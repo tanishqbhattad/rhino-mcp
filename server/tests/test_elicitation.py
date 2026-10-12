@@ -189,3 +189,42 @@ async def test_declined_response_tells_the_model_not_to_retry(rhino):
     rhino(842)
     r = await call("delete_objects", {"params": {"object_ids": ["all"]}}, responder("decline"))
     assert "Do not retry" in r["retry_hint"]
+
+
+# ── ping reports what the connected client actually supports ────────────
+
+
+@pytest.fixture
+def rhino_down(monkeypatch):
+    """ping's client report must not need Rhino - that is when people debug."""
+    async def refuse(*_a, **_k):
+        raise ConnectionRefusedError("Rhino is not running")
+    monkeypatch.setattr(S, "get_connection", refuse)
+
+
+async def ping_as(elicit: bool, progress: bool) -> dict:
+    kw = {"elicitation_callback": responder("accept")} if elicit else {}
+
+    async def on_progress(_p, _t, _m):
+        pass
+
+    async with create_connected_server_and_client_session(S.mcp, **kw) as client:
+        res = await client.call_tool("ping", {}, progress_callback=on_progress if progress else None)
+        return payload(res)
+
+
+async def test_ping_reports_a_client_that_supports_neither(rhino_down):
+    r = await ping_as(elicit=False, progress=False)
+    c = r["client"]
+    assert c["elicitation"] is False and c["sends_progress_token"] is False
+    assert c["name"]                                     # clientInfo is reported
+    assert "without a confirmation" in c["meaning"]
+    assert "not be visible" in c["meaning"]
+
+
+async def test_ping_reports_a_client_that_supports_both(rhino_down):
+    """A progress token only appears when the client asks for progress on the call -
+    without it the SDK's report_progress silently does nothing."""
+    c = (await ping_as(elicit=True, progress=True))["client"]
+    assert c["elicitation"] is True and c["sends_progress_token"] is True
+    assert "WILL be shown" in c["meaning"]

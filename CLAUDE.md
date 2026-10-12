@@ -26,7 +26,7 @@ New features should be able to tell the model *it built the wrong thing* — not
 ```powershell
 # Python
 uv --directory server sync --group dev --frozen
-uv --directory server run python -m pytest -q          # 140 collected
+uv --directory server run python -m pytest -q          # 143 collected
 # If uv can't reinstall because a running MCP server holds rhino-architect.exe open
 # (happens after a version bump), add --no-sync - the install is editable anyway.
 uv --directory server run ruff check src tests ../evals
@@ -55,8 +55,9 @@ uv --directory server run python ../evals/distill_session.py report latest
    coverage, protocol version and advertised features instead.
 5. **Use absolute paths with .NET file APIs in PowerShell** — they use the process cwd, not
    `Set-Location`.
-6. **Refresh `dist/plugin/` on every release.** It's what `INSTALL.bat` ships to users; it once
-   drifted six weeks behind source.
+6. **Refresh `dist/plugin/` on every change to `plugin/*.cs`.** It's what `INSTALL.bat` ships to
+   users; it once drifted six weeks behind source. The staleness check can't detect a pure
+   behaviour fix (no version/command/protocol change), so don't wait for it to complain.
 7. **`VERSION` and `server/pyproject.toml:version` must match.**
 8. **Don't restart Claude Desktop programmatically** — it kills the session. Ask the user.
 9. Fully qualify **`System.Environment`** in the plugin (`Rhino.DocObjects.Environment` collides).
@@ -74,6 +75,12 @@ uv --directory server run python ../evals/distill_session.py report latest
     and `restore_checkpoint` elicit confirmation. A client *without* the capability must behave
     exactly as before (never refuse). One that claimed it and then failed is refused. Both
     directions are pinned in `test_elicitation.py`, and mutation-tested.
+14. **Every checkpoint path goes through `CheckpointPolicy(p)`.** `execute_script` once kept its
+    own older rule and silently ignored `checkpoint="off"`/`"force"`. Pinned by
+    `test_every_checkpoint_path_honours_the_per_call_policy`.
+15. **What a client supports is measured, not assumed:** `ping` returns a `client` block
+    (elicitation, progress token). Tan's client declares neither, so confirmations and live
+    progress are invisible there by design.
 
 ## Where things live
 

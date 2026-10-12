@@ -317,6 +317,8 @@ CI builds the plugin, lints, and runs the test suite on every push.
 - **Confirmation before big deletes and checkpoint restores** (MCP elicitation) — the server knows what the model doesn't: that `delete_objects(["all"])` means 842 objects including hidden ones, or that a restore throws away everything since the save. Clients that support elicitation ask you first, quoting the real count; saying no means nothing is touched. Clients without it behave as before
 - **Distilled eval tasks check elevation**, not just size — a roof dropped from 8 m to the ground used to pass every drafted assertion
 - **`build.bat` fixed**: it no longer reports `BUILD SUCCESSFUL` when Rhino blocked the install (it also used to delete the plugin's DLLs before failing), and it now works from any folder. It also reads its version from `VERSION`; release notes for v4.10–v4.15 added in `docs/`
+- **`checkpoint="off"` now works on `execute_script`** — it was silently ignored there (as was `"force"`), so read-only scripts still wrote a full `.3dm` snapshot, the cost the setting exists to avoid on big models
+- **`ping` reports what your MCP client supports** — whether it can show confirmations (elicitation) and whether it asks for live progress, so you can see why a feature is or isn't visible instead of guessing
 
 ### v4.12.0 – v4.15.0
 - Self-describing tool schemas, `capture(fit=...)`, layer/selector fixes, `assert_dimensions`, `capture_elevations`, `run_selftest` and eval task 10 — see [`docs/RELEASE_NOTES_v4.10-v4.15.md`](docs/RELEASE_NOTES_v4.10-v4.15.md)

@@ -248,6 +248,44 @@ async def _confirm(ctx: Any, message: str) -> str:
     return "declined" if res.action == "decline" else "cancelled"
 
 
+def _client_report(ctx: Any) -> dict:
+    """What the CONNECTED MCP client supports, as declared - not inferred.
+
+    Both v4.16 features depend on the client, and both fail invisibly without it:
+    - elicitation needs the client to declare the capability at initialize, or
+      confirmations are skipped (by design - deletes then behave as before)
+    - progress needs the client to attach a progressToken to each tool call. The SDK's
+      report_progress silently returns without one, so the plugin's frames arrive and
+      are dropped, and the user sees nothing.
+    Found necessary when a live delete in a real client ran with no dialog and
+    there was no way to see why.
+    """
+    out: dict[str, Any] = {}
+    if ctx is None:
+        return {"known": False}
+    try:
+        cp = ctx.session.client_params
+        if cp is not None:
+            out["name"] = cp.clientInfo.name
+            out["version"] = cp.clientInfo.version
+            out["mcp_protocol"] = cp.protocolVersion
+    except Exception:
+        pass
+    out["elicitation"] = _client_can_elicit(ctx)
+    try:
+        meta = ctx.request_context.meta
+        out["sends_progress_token"] = bool(meta is not None and meta.progressToken is not None)
+    except Exception:
+        out["sends_progress_token"] = False
+    out["meaning"] = (
+        ("Delete/restore confirmations WILL be shown. " if out["elicitation"] else
+         "No elicitation: large deletes and restores run without a confirmation. ")
+        + ("Long operations will show live progress." if out["sends_progress_token"] else
+           "No progress token on this call: live progress will not be visible in this client.")
+    )
+    return out
+
+
 def _not_confirmed(verdict: str, what: str) -> dict:
     return {
         "status": "cancelled",
@@ -1461,7 +1499,7 @@ async def arch_defaults_resource() -> dict:
 # Tools --------------------------------------------------
 
 @mcp.tool(name="ping", annotations=RO)
-async def ping(params: Optional[Empty] = None) -> dict:
+async def ping(params: Optional[Empty] = None, ctx: Context = None) -> dict:
     """Health check — verify Rhino bridge is reachable on 127.0.0.1:9544.
 
     Returns: bridge status, Rhino version, document name, model units, scene_version (etag),
@@ -1535,16 +1573,19 @@ async def ping(params: Optional[Empty] = None) -> dict:
             data["client_mode"] = "multiplexed" if conn._server_multiplex else "legacy"
         except Exception:
             pass
+        data["client"] = _client_report(ctx)
         return data
     except asyncio.TimeoutError:
         return {"status": "error",
                 "error_code": "RHINO_PING_TIMEOUT",
                 "message": "Timed out waiting for Rhino AIBridge to answer ping.",
                 "recoverable": True,
-                "hint": "Run AIBridgeStop then AIBridge in Rhino. If Rhino is closing or hidden, close it in Task Manager and reopen."}
+                "hint": "Run AIBridgeStop then AIBridge in Rhino. If Rhino is closing or hidden, close it in Task Manager and reopen.",
+                "client": _client_report(ctx)}
     except Exception as e:
         return {"status": "error", "message": str(e),
-                "hint": "Is Rhino running with the AIBridge plugin loaded? Check 127.0.0.1:9544."}
+                "hint": "Is Rhino running with the AIBridge plugin loaded? Check 127.0.0.1:9544.",
+                "client": _client_report(ctx)}
 
 
 @mcp.tool(name="query_scene", annotations=RO)

@@ -2,9 +2,8 @@
 
 **Written:** 2026-09-11 · **Updated:** 2026-09-22 for v4.16.0
 **Repo:** `C:\Users\Tanishq\Documents\rhino-mcp` → https://github.com/tanishqbhattad/rhino-mcp
-**State:** `v4.16.0` is on branch `release/v4.16.0`, pushed to `origin`. **No PR yet, so no
-CI has run; not merged, not tagged.** `main` is still at v4.15.0 (`1ba368e`). The last git tag
-is `v4.8.0` — nothing after it was ever tagged.
+**State:** v4.16.0 is on `main`, fast-forwarded from `release/v4.16.0` on 2026-10-13 with CI
+green on both jobs. **Not tagged** — the last git tag is still `v4.8.0`.
 
 This document is written for an engineer (or Claude Code) picking the project up cold.
 Read §1–§3 to get oriented, §4 before you touch anything, §5 to run it, §9 for what's open.
@@ -78,7 +77,7 @@ rhino-mcp/
 │   │   ├── material_downloader.py 374 L
 │   │   ├── doctor.py             190 L  — `uv run rhino-architect-doctor`
 │   │   └── validation.py          12 L
-│   └── tests/                   140 collected tests, 7 files — see §6
+│   └── tests/                   143 collected tests, 7 files — see §6
 │
 ├── plugin/                      the C# half (12,104 L of .cs total)
 │   ├── CommandHandler.cs        5903 L  — THE dispatch table. All 160 commands land here.
@@ -242,6 +241,13 @@ protocol version and advertised features**, and it:
 > never negotiates — so the client degrades silently and the capability simply does not exist
 > for anyone who installed from GitHub. Same class as the six-week-stale plugin, on an axis
 > nothing was measuring.
+>
+> **What the check still cannot see: behaviour.** A fix inside an existing command changes no
+> version, no command name, no protocol string and no feature, so a `dist/` WITHOUT the fix
+> passes every check. That nearly shipped the `checkpoint="off"` fix out of `dist/`.
+> **Refresh `dist/plugin/` on every change to `plugin/*.cs`, not only when the check fails.**
+> (A CI rule comparing the last commit touching `plugin/*.cs` with the last one touching the
+> `.rhp` would enforce it; it needs `fetch-depth: 0` and isn't built yet.)
 
 ### 4.5 .NET methods use the *process* cwd, not PowerShell's `Set-Location`
 
@@ -371,16 +377,16 @@ running Rhino and a running MCP server, and holds the window open with `set /p`.
 
 ## 6. Tests and evals
 
-### Unit tests — 140 collected, 7 files
+### Unit tests — 143 collected, 7 files
 
 | File | Collected | Covers |
 |---|---|---|
 | `test_rhino_ai_bridge.py` | 53 | the original broad suite |
 | `test_protocol.py` | 23 | Protocol 5.1: framing, multiplex, retry, cancel, progress + its MCP bridge |
-| `test_field_report_regressions.py` | 17 | field-report fixes A1/A2/A6/A7, schema/eval contracts, progress wiring |
+| `test_field_report_regressions.py` | 18 | field-report fixes A1/A2/A6/A7, schema/eval contracts, progress wiring, checkpoint policy |
 | `test_python3_harness.py` | 14 | `execute_python3` output/exception capture (runs the harness, no Rhino) |
 | `test_distill_session.py` | 15 | WAL parsing, pairing, truncation, failure/retry mining, draft tolerances |
-| `test_elicitation.py` | 13 | delete/restore confirmation over a real in-memory MCP client |
+| `test_elicitation.py` | 15 | delete/restore confirmation + `ping`'s client report, over a real in-memory MCP client |
 | `test_rab.py` | 5 | `rab` helpers |
 
 > Counted as pytest *collects* them, not as `def test_` lines. They differ:
@@ -492,10 +498,8 @@ verified live in Rhino before being called done.
 
 ## 9. What's open
 
-### v4.16.0 is pushed on a branch, not shipped.
-`release/v4.16.0` holds the whole release (see `README.md` changelog). To ship it: open a PR
-into `main` (CI only runs on PRs and on `main`), confirm CI is green, merge, and tag
-`v4.16.0`. Nothing else is mid-flight.
+### v4.16.0 is on `main`, untagged.
+CI ran green on it. Remaining: a tag. Nothing else is mid-flight.
 
 ### Two items that need Tan (not code)
 
@@ -516,10 +520,13 @@ into `main` (CI only runs on PRs and on `main`), confirm CI is green, merge, and
 - **Only `batch` reports *real* percent progress.** Everything else long gets the elapsed-time
   heartbeat. `place_openings_on_facade` and `derive_floors_from_mass` walk lists internally and
   could report `wall i of n` from their loops — worth doing if they turn out to be slow.
-- **Which real MCP clients show elicitation prompts is unverified.** The confirmations are
-  proven against the SDK's own client and a live Rhino, but not yet inside Claude Desktop or
-  Claude Code. A client that doesn't advertise the capability simply never gets asked, which
-  is the pre-v4.16 behaviour.
+- **The client Tan actually uses supports neither elicitation nor progress.** Measured with
+  `ping`'s `client` report on 2026-10-13: `local-agent-mode-rhino-architect` (MCP
+  `2025-11-25`) declares no elicitation capability and sends no progress token. So delete/
+  restore confirmations are skipped and live progress is invisible there. Both features are
+  correct and verified against the SDK's own client; they light up in any client that
+  supports them. Call `ping` and read `client` to see what the current client does. Don't
+  infer it.
 - **The WAL truncates params at ~300 chars**, so `execute_script` bodies never reach it and the
   distiller cannot mine `rab` usage. Widening the budget is a plugin change.
 - **`run_selftest` measures ~700 ms warm** here vs ~570 ms when written. Not isolated.
