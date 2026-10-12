@@ -2,8 +2,9 @@
 
 **Written:** 2026-09-11 · **Updated:** 2026-09-22 for v4.16.0
 **Repo:** `C:\Users\Tanishq\Documents\rhino-mcp` → https://github.com/tanishqbhattad/rhino-mcp
-**State:** v4.16.0 is on `main`, fast-forwarded from `release/v4.16.0` on 2026-10-13 with CI
-green on both jobs. **Not tagged** — the last git tag is still `v4.8.0`.
+**State:** don't trust a date in this file for that — ask git: `git log --oneline -1 origin/main`
+and `git describe --tags origin/main`. Releases are tagged `vX.Y.Z` on `main` (v4.16.0 onward;
+v4.9–v4.15 were never tagged).
 
 This document is written for an engineer (or Claude Code) picking the project up cold.
 Read §1–§3 to get oriented, §4 before you touch anything, §5 to run it, §9 for what's open.
@@ -498,8 +499,8 @@ verified live in Rhino before being called done.
 
 ## 9. What's open
 
-### v4.16.0 is on `main`, untagged.
-CI ran green on it. Remaining: a tag. Nothing else is mid-flight.
+### Nothing is mid-flight.
+v4.16.0 shipped to `main`. Check `git describe --tags origin/main` for the current release.
 
 ### Two items that need Tan (not code)
 
