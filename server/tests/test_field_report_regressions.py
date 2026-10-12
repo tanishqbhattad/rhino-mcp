@@ -94,6 +94,30 @@ def test_heartbeat_is_stopped_before_the_response_is_written():
     assert "Math.Min(99.0" in body
 
 
+def test_every_checkpoint_path_honours_the_per_call_policy():
+    """checkpoint="off"/"force" were silently ignored on execute_script.
+
+    v4.10.1 taught the policy to the U() wrapper; ExecuteScript kept an older check
+    of legacy auto_checkpoint only, so "off" still wrote a full .3dm - found live when
+    a checkpoint="off" script on an unchanged scene came back with a 60 KB snapshot.
+    Every SaveAutoCheckpoint call must now take its policy from CheckpointPolicy.
+    """
+    src = _cs("CommandHandler.cs")
+    calls = [m.start() for m in re.finditer(r"SaveAutoCheckpoint\(", src)]
+    defn = src.index("JObject SaveAutoCheckpoint(")
+    for pos in calls:
+        if pos == defn + len("JObject "):
+            continue
+        line = src[src.rfind("\n", 0, pos) + 1: src.find("\n", pos)]
+        assert "CheckpointPolicy" in line or "cpPolicy" in line, (
+            f"checkpoint call ignores the per-call policy: {line.strip()}"
+        )
+    script = src[src.index("JObject ExecuteScript("):]
+    script = script[:script.index("\n        JObject ", 10)]
+    assert "CheckpointPolicy(p)" in script
+    assert 'p?["auto_checkpoint"]' not in script, "ExecuteScript must not re-implement the rule"
+
+
 def test_progress_channel_keeps_mcp_progress_monotonic_and_ordered():
     """Two emitters (heartbeat + handler) share one channel; MCP needs monotonic progress."""
     src = _cs("OperationRegistry.cs")

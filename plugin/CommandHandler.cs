@@ -508,12 +508,7 @@ namespace RhinoAIBridge
                 if (_batchDepth == 0 && _atomicBatchDepth == 0
                     && AutoCheckpointUndoNames.Contains(name))
                 {
-                    // v4.10.1: per-call policy. `checkpoint` wins; legacy
-                    // auto_checkpoint:false still means "off".
-                    var policy = p?["checkpoint"]?.ToString();
-                    if (string.IsNullOrWhiteSpace(policy))
-                        policy = p?["auto_checkpoint"]?.ToObject<bool>() == false ? "off" : "auto";
-                    autoCheckpoint = SaveAutoCheckpoint(name, policy);
+                    autoCheckpoint = SaveAutoCheckpoint(name, CheckpointPolicy(p));
                     // Keep responses lean: only report a checkpoint that was actually
                     // written, or a skip that leaves a real gap (throttled).
                     if (autoCheckpoint?["skipped"]?.ToObject<bool>() == true &&
@@ -989,6 +984,23 @@ namespace RhinoAIBridge
             ["operation"] = operation,
             ["note"] = "Pass checkpoint='force' to snapshot anyway, or 'off' to never snapshot this call.",
         };
+
+        /// <summary>
+        /// The per-call checkpoint policy: `checkpoint` wins ("auto" | "off" | "force");
+        /// legacy auto_checkpoint:false still means "off".
+        ///
+        /// One helper for EVERY checkpoint path. v4.10.1 taught this rule to the U()
+        /// wrapper only; ExecuteScript kept its own older check, so checkpoint="off" and
+        /// "force" were silently ignored on execute_script - the one tool whose docs tell
+        /// the model to pass "off" because full .3dm writes are expensive on big models.
+        /// </summary>
+        static string CheckpointPolicy(JObject p)
+        {
+            var policy = p?["checkpoint"]?.ToString();
+            if (string.IsNullOrWhiteSpace(policy))
+                policy = p?["auto_checkpoint"]?.ToObject<bool>() == false ? "off" : "auto";
+            return policy.Trim().ToLowerInvariant();
+        }
 
         JObject SaveAutoCheckpoint(string operation, string policy = "auto")
         {
@@ -4778,9 +4790,10 @@ namespace RhinoAIBridge
         JObject ExecuteScript(JObject p)
         {
             string code = p["code"]?.ToString();
-            JObject autoCheckpoint = p?["auto_checkpoint"]?.ToObject<bool>() == false
-                ? null
-                : SaveAutoCheckpoint("Script");
+            // Same policy rule as every other checkpoint path (see CheckpointPolicy). "off"
+            // stays silent in the response, as legacy auto_checkpoint:false always was.
+            var cpPolicy = CheckpointPolicy(p);
+            JObject autoCheckpoint = cpPolicy == "off" ? null : SaveAutoCheckpoint("Script", cpPolicy);
             uint uid = Doc.BeginUndoRecord(p["undo_name"]?.ToString() ?? "AI: Script");
             try
             {
