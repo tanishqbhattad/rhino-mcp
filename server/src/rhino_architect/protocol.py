@@ -280,6 +280,10 @@ class RhinoProtocol:
         if self._writer is None:
             await self.connect()
 
+    def supports(self, feature: str) -> bool:
+        """Whether the connected plugin advertised a feature in its handshake."""
+        return feature in self._server_features
+
     # ── Framing ──────────────────────────────────────────────────────
 
     async def _send(self, payload: dict[str, Any], sent_flag: list | None = None) -> None:

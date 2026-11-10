@@ -1,9 +1,20 @@
 [project]
 name = "rhino-architect"
 version = "4.16.0"
-description = "Rhino MCP server: AI-assisted architectural modelling in Rhino 8 (protocol 5 multiplexed transport, intent validation, rab geometry stdlib, lean/standard/full tool profiles)"
-readme = "README.md"
+description = "MCP server for AI-assisted architectural modelling in Rhino 8, with intent validation, Python scripting, and geometry tools."
+readme = { text = "MCP server for AI-assisted architectural modelling in Rhino 8. Run with uvx rhino-architect@latest. Requires Rhino 8 and the separately installed AIBridge plugin. See https://github.com/tanishqbhattad/rhino-mcp for setup and documentation.", content-type = "text/markdown" }
 license = { text = "MIT" }
+authors = [{ name = "Tanishq Bhattad" }]
+keywords = ["mcp", "rhino", "rhino3d", "architecture", "cad", "ai"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
 requires-python = ">=3.10"
 dependencies = [
     "mcp[cli]>=2.0.0,<3",
@@ -15,14 +26,22 @@ dependencies = [
     "openai>=1.0",          # used by chat.py - works for OpenAI, Ollama, and any OAI-compatible endpoint
 ]
 
+[project.urls]
+Homepage = "https://github.com/tanishqbhattad/rhino-mcp"
+Repository = "https://github.com/tanishqbhattad/rhino-mcp"
+Issues = "https://github.com/tanishqbhattad/rhino-mcp/issues"
+
 [project.scripts]
 rhino-architect = "rhino_architect.server:main"
-rhino-chat      = "chat:main"          # uv run rhino-chat  (or: uv run python chat.py)
+# chat.py is a repository demo client, not part of the MCP server wheel.
 rhino-architect-doctor = "rhino_architect.doctor:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src/rhino_architect", "/pyproject.toml", "/README.md"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rhino_architect"]

@@ -36,7 +36,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from mcp.server.mcpserver import (
     Context,
@@ -1460,9 +1460,10 @@ class ScriptInput(BaseModel):
 
 class Python3Input(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
-    code: str = Field(..., description="CPython 3 code to run in Rhino 8 via RhinoCode/rhinocode.")
+    code: str = Field(..., description="CPython 3 code to run in Rhino 8 in-process, or via the rhinocode CLI.")
+    engine: Literal["auto", "inprocess", "rhinocode"] = "auto"
     timeout_seconds: int = Field(default=45, ge=1, le=300)
-    rhino_id: Optional[str] = Field(None, description="Optional rhinocode pipe id from `rhinocode list --json`.")
+    rhino_id: Optional[str] = Field(None, description="Optional pipe id for engine='rhinocode' from `rhinocode list --json`.")
     keep_script: bool = Field(default=False, description="Keep the temporary .py file for debugging.")
 
 
@@ -2588,52 +2589,97 @@ async def run_python(params: ScriptInput) -> dict:
 
 
 @mcp.tool(name="execute_python3", annotations=WR)
-async def execute_python3(params: Python3Input) -> dict:
-    """Run CPython 3 in Rhino 8 via RhinoCode's official `rhinocode` CLI.
+async def execute_python3(params: Python3Input, ctx: Context = None) -> dict:
+    """Run CPython 3 inside Rhino through the plugin's in-process Script Editor runner.
 
-    This supplements `execute_script`, which uses Rhino's legacy IronPython engine.
-
-    Returns the script's real stdout/stderr - print() your measurements. A script that
-    raises returns status "error" with error_code PY3_SCRIPT_ERROR and a traceback
-    pointing at your line, so status "ok" means it genuinely ran to the end.
-    timeout_seconds is the real wait (the script keeps running in Rhino past it).
-
-    Requirements:
-    - Rhino 8.11+ with RhinoCode installed
-    - RhinoCode script server running (`StartScriptServer`; this tool starts it)
-    - AIBridge in Developer mode
+    engine="auto" prefers in-process when advertised, otherwise uses the rhinocode
+    CLI (Rhino 8.11+). "inprocess" requires the updated plugin; "rhinocode" forces
+    the CLI. Requires Developer mode. Returns captured output and script errors.
+    A timeout or missing result may leave partial work; failures are never rerun.
     """
+    engine = "CPython 3 (in-process)" if params.engine == "inprocess" else "RhinoCode CPython 3"
+
+    def finish(result: dict) -> dict:
+        result.setdefault("engine", engine)
+        result.setdefault("traceback", None)
+        result.setdefault("error_code", None)
+        truncated = bool(result.get("output_truncated", False))
+        for key in ("stdout", "stderr", "traceback"):
+            if key == "traceback" and result[key] is None:
+                continue
+            result[key], cut = _cap_output(result.get(key) or "")
+            truncated = truncated or cut
+        result["output_truncated"] = truncated
+        return result
+
     blocked, health = await _developer_mode_required()
     if blocked:
-        return blocked
+        return finish(blocked)
+
+    if params.engine != "rhinocode":
+        try:
+            conn = await get_connection()
+            available = conn.supports("py3_inproc")
+            if available:
+                engine = "CPython 3 (in-process)"
+                resp = await conn.send_command(
+                    "run_python3", {"code": params.code, "keep_script": params.keep_script},
+                    timeout=params.timeout_seconds, on_progress=_progress_bridge(ctx),
+                )
+                result = dict(resp.result or {})
+                result["status"] = "ok" if resp.ok else "error"
+                if resp.message:
+                    result["message"] = resp.message
+                if resp.scene_version is not None:
+                    result.setdefault("scene_version", resp.scene_version)
+                if result.get("error_code") == "PY3_NO_RESULT":
+                    result["retry_hint"] = (
+                        "The script may have partly run. Do not retry automatically; inspect "
+                        'the scene and diagnostics before explicitly using engine="rhinocode".'
+                    )
+                return finish(result)
+            if params.engine == "inprocess":
+                return finish({
+                    "status": "error", "error_code": "PY3_INPROC_UNAVAILABLE",
+                    "message": "The plugin does not advertise the in-process CPython runner.",
+                    "retry_hint": 'Update the Rhino plugin, or use engine="rhinocode".',
+                })
+        except RhinoConnectionError as exc:
+            return finish({
+                "status": "error", "error_code": "RHINO_NOT_CONNECTED", "message": str(exc),
+                "retry_hint": (
+                    "The script may have partly run. Do not retry automatically; inspect "
+                    'the scene before explicitly using engine="rhinocode".'
+                ),
+            })
 
     version = _parse_rhino_version(health.get("rhino_version"))
     if version is None or version < (8, 11):
-        return {
+        return finish({
             "status": "error",
             "error_code": "RHINOCODE_UNSUPPORTED_RHINO_VERSION",
             "message": "execute_python3 requires Rhino 8.11+ with RhinoCode script server support.",
             "rhino_version": health.get("rhino_version", "unknown"),
             "retry_hint": "Use execute_script on Rhino 8.9, or update Rhino to 8.11+ for CPython 3.",
-        }
+        })
 
     rhinocode = _find_rhinocode()
     if not rhinocode:
-        return {
+        return finish({
             "status": "error",
             "error_code": "RHINOCODE_NOT_FOUND",
             "message": "Could not find Rhino 8's rhinocode CLI.",
             "retry_hint": r"Install/update Rhino 8.11+, or add C:\Program Files\Rhino 8\System to PATH.",
-        }
+        })
 
     start = await _exec_simple("start_script_server", {})
     if start.get("status") != "ok" or start.get("started") is not True:
-        return {
+        return finish({
             "status": "error",
             "error_code": "SCRIPT_SERVER_FAILED",
             "message": "Could not start RhinoCode script server. Rhino 8.11+ is required.",
             "start_result": start,
-        }
+        })
 
     work = tempfile.mkdtemp(prefix="rab_py3_")
     user_path = os.path.join(work, "script.py")
@@ -2661,12 +2707,12 @@ async def execute_python3(params: Python3Input) -> dict:
         base["script_path"] = user_path
     try:
         if proc["returncode"] != 0:
-            return {
+            return finish({
                 **base, "status": "error", "error_code": "RHINOCODE_FAILED",
                 "message": "rhinocode could not hand the script to Rhino's script server.",
                 "stdout": proc["stdout"], "stderr": proc["stderr"],
                 "retry_hint": "Check `rhinocode list` shows this Rhino, or pass rhino_id.",
-            }
+            })
 
         rec = await _await_result_file(result_path, deadline)
         elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
@@ -2674,30 +2720,27 @@ async def execute_python3(params: Python3Input) -> dict:
             # The script may still be running inside Rhino - it cannot be cancelled
             # from here. Keep the work dir so its result can still be read later.
             keep = True
-            return {
+            return finish({
                 **base, "status": "error", "error_code": "PY3_TIMEOUT",
                 "message": (f"No result after {params.timeout_seconds}s. The script may still "
                             "be running inside Rhino; its output will land in result_path."),
                 "result_path": result_path, "elapsed_ms": elapsed_ms,
                 "retry_hint": "Raise timeout_seconds (max 300) or split the work into phases.",
-            }
+            })
 
-        stdout, out_cut = _cap_output(rec.get("stdout") or "")
-        stderr, err_cut = _cap_output(rec.get("stderr") or "")
         ok = bool(rec.get("ok"))
         result = {
             **base, "status": "ok" if ok else "error",
-            "stdout": stdout, "stderr": stderr, "elapsed_ms": elapsed_ms,
+            "stdout": rec.get("stdout") or "", "stderr": rec.get("stderr") or "",
+            "elapsed_ms": elapsed_ms,
         }
-        if out_cut or err_cut:
-            result["output_truncated"] = True
         if rec.get("exit_code") is not None:
             result["exit_code"] = rec["exit_code"]
         if not ok:
             result["error_code"] = "PY3_SCRIPT_ERROR"
             result["traceback"] = rec.get("traceback")
             result["message"] = "The script raised inside Rhino - see traceback."
-        return result
+        return finish(result)
     finally:
         if not keep:
             shutil.rmtree(work, ignore_errors=True)

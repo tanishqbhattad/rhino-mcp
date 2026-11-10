@@ -43,7 +43,7 @@ namespace RhinoAIBridge
         public const string PROTOCOL_VERSION = "5.1";
         public static readonly string[] FEATURES =
             { "multiplex", "idempotent_retry", "cancel", "binary_image", "columnar_query", "wal",
-              "progress" };
+              "progress", "py3_inproc" };
 
         // Cap concurrent client connections so a flood of fire-and-forget tasks can't
         // exhaust threads/sockets. (security hardening #4)
