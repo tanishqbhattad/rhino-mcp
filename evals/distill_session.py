@@ -38,6 +38,7 @@ import re
 import sys
 from collections import Counter
 from datetime import datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server" / "src"))
@@ -127,6 +128,8 @@ def _make_op(begin: dict | None, end: dict | None) -> dict:
         "ts": (begin or end or {}).get("ts"),
         "ms": ms,
         "status": (end or {}).get("status") or ("UNFINISHED" if begin else "?"),
+        "error_code": (end or {}).get("error_code"),
+        "message": (end or {}).get("message"),
         "scene_version": src.get("scene_version"),
         "params": (begin or {}).get("params") or "",
         "finished": end is not None,
@@ -150,6 +153,345 @@ def _unescape(params: str) -> str:
     an option; substituting the three whitespace escapes is enough and cannot fail.
     """
     return params.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t")
+
+
+# Three subsequent ops allow an inspection between attempts without joining
+# unrelated work later in a session. These are index distances, not elapsed time.
+RETRY_WINDOW = 3
+WRONG_DEFAULT_WINDOW = 3
+# At most 10% text edits permits small corrections, not a rewritten request.
+RETRY_MAX_EDIT_RATIO = 0.10
+# Five calls is enough repetition to justify teaching batch/list parameters.
+CALL_STORM_MIN_LENGTH = 5
+# Bound examples so a large session still leaves the ranked fixes readable.
+TAXONOMY_EXAMPLE_LIMIT = 5
+
+SCRIPT_COMMANDS = {
+    "execute_script", "run_python", "execute_python3", "run_python3", "run_command",
+}
+
+# The ONE workaround table: API-call regex -> existing server.py tool. Call
+# lookaheads avoid matching longer identifiers; Export is a native macro token.
+# This is evidence of overlap, not proof a whole script can be replaced: comments,
+# getters, dead code and advanced overloads can match. Truncated prefixes are
+# scanned too, because a visible call is still useful evidence of tool friction.
+WORKAROUND_PATTERNS = (
+    (r"\b(?:rs\.Add(?:Box|Sphere|Cylinder|Cone|Point|Line|Polyline|Circle|Arc|Ellipse)|Brep\.CreateFromBox)\s*(?=\()", "create_object"),
+    (r"\brs\.DeleteObjects?\s*(?=\()", "delete_objects"),
+    (r"\b(?:rs\.AddLayer|Layers\.Add)\s*(?=\()", "create_layer"),
+    (r"\b(?:rs\.(?:Move|Rotate|Scale|Mirror|Copy)Objects?|Transform\.(?:Translation|Rotation|Scale|Mirror))\s*(?=\()", "transform_objects"),
+    (r"\b(?:Boolean(?:Union|Difference|Intersection)|rs\.Boolean(?:Union|Difference|Intersection)|Brep\.CreateBoolean(?:Union|Difference|Intersection))\s*(?=\()", "boolean_operation"),
+    (r"\b(?:ExtrudeCurve(?:Straight|Point)?|rs\.ExtrudeCurve(?:Straight|Point)?|Extrusion\.Create|Surface\.CreateExtrusion)\s*(?=\()", "extrude_curve"),
+    (r"(?<![\w-])_?-Export\b", "export_objects"),
+    (r"\b(?:rs\.AddLoftSrf|Brep\.CreateFromLoft)\s*(?=\()", "loft_surface"),
+    (r"\b(?:rs\.AddSweep1|SweepOneRail\.PerformSweep)\s*(?=\()", "sweep1"),
+    (r"\b(?:rs\.AddSweep2|SweepTwoRail\.PerformSweep)\s*(?=\()", "sweep2"),
+    (r"\b(?:rs\.AddPipe|Brep\.CreatePipe)\s*(?=\()", "pipe_curve"),
+    (r"\b(?:rs\.AddNetworkSrf|NurbsSurface\.CreateNetworkSurface)\s*(?=\()", "network_surface"),
+    (r"\b(?:rs\.AddRevSrf|RevSurface\.Create)\s*(?=\()", "revolve_profile"),
+    (r"\brs\.(?:ObjectName|ObjectColor|ObjectLayer|(?:Show|Hide)Objects?)\s*(?=\()", "modify_object"),
+    (r"\brs\.(?:SelectObjects?|UnselectAllObjects)\s*(?=\()", "select_objects"),
+    (r"\brs\.(?:ViewCameraTarget|ViewCamera|ViewTarget)\s*(?=\()", "set_camera"),
+)
+
+
+def _params_dict(op: dict) -> dict | None:
+    """Decode ordinary/doubly encoded params; unknown/truncated JSON stays unknown.
+
+    Only workaround scanning can use partial params safely. The other detectors
+    abstain rather than equating requests whose unseen suffixes may differ.
+    """
+    params = op.get("params") or {}
+    for _ in range(2):
+        if not isinstance(params, str):
+            break
+        try:
+            params = json.loads(params)
+        except (ValueError, TypeError):
+            return None
+    return params if isinstance(params, dict) else None
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _one_line(value) -> str:
+    return " ".join(str(value).split())
+
+
+def _finding(indices: list[int], command: str, explanation: str, **details) -> dict:
+    """All taxonomy indices are zero-based positions in the paired, sorted ops."""
+    return {"op_indices": indices, "command": command,
+            "explanation": _one_line(explanation), "count": 1, **details}
+
+
+def _is_failure(op: dict) -> bool:
+    return op.get("finished", True) and str(op.get("status", "")).lower() == "error"
+
+
+def detect_failed_calls(ops: list[dict]) -> list[dict]:
+    """Group ended error ops by command and code, else first message line.
+
+    Current plugin WALs often contain status alone; keep those in an explicit
+    unknown-error group instead of inventing a diagnosis.
+    """
+    groups = {}
+    for i, op in enumerate(ops):
+        if not _is_failure(op):
+            continue
+        code = op.get("error_code")
+        message = str(op.get("message") or "").splitlines()
+        error = str(code) if code else (message[0] if message else "error (no code/message in WAL)")
+        key = (op["type"], bool(code), error)
+        if key not in groups:
+            groups[key] = _finding([], op["type"], error, error=error,
+                                   error_code=code, count=0)
+        finding = groups[key]
+        finding["op_indices"].append(i)
+        finding["count"] += 1
+        finding["explanation"] = f"{finding['count']} failed call(s): {_one_line(error)}"
+    return list(groups.values())
+
+
+def _nearly_same_params(left: dict | None, right: dict | None) -> bool:
+    """Same top-level keys and <=10% edits in sorted, compact JSON text.
+
+    Edit ratio is 1 - SequenceMatcher.ratio (autojunk disabled); sorting removes
+    key-order/whitespace differences. Both comparison directions must pass so
+    argument order cannot change the verdict. Long shared scripts can hide a
+    meaningful small change; this is a candidate retry, not an intent judgement.
+    """
+    if left is None or right is None or left.keys() != right.keys():
+        return False
+    a, b = _canonical(left), _canonical(right)
+    return all(1 - SequenceMatcher(None, x, y, autojunk=False).ratio()
+               <= RETRY_MAX_EDIT_RATIO for x, y in ((a, b), (b, a)))
+
+
+def detect_retries(ops: list[dict]) -> list[dict]:
+    """One finding per chain: nearest similar call within 3 ops of each failure.
+
+    Attempts includes the initial failure. A chain stops at success, an unknown
+    outcome, or no match; succeeded is true only for an explicit ok status.
+    """
+    findings = []
+    params = [_params_dict(op) for op in ops]
+    claimed = set()
+    for i, op in enumerate(ops):
+        if i in claimed or not _is_failure(op):
+            continue
+        indices = [i]
+        current = i
+        while _is_failure(ops[current]):
+            next_index = next((j for j in range(current + 1, min(len(ops), current + RETRY_WINDOW + 1))
+                               if j not in claimed and ops[j]["type"] == op["type"]
+                               and _nearly_same_params(params[current], params[j])), None)
+            if next_index is None:
+                break
+            indices.append(next_index)
+            claimed.add(next_index)
+            current = next_index
+        if len(indices) > 1:
+            succeeded = str(ops[current].get("status", "")).lower() == "ok"
+            outcome = "succeeded" if succeeded else "did not succeed"
+            findings.append(_finding(indices, op["type"],
+                                     f"retry {outcome} after {len(indices)} attempts",
+                                     attempts=len(indices), succeeded=succeeded,
+                                     final_status=ops[current].get("status")))
+    return findings
+
+
+def detect_workarounds(ops: list[dict]) -> list[dict]:
+    """One finding per (script op, covered tool), even if a call repeats."""
+    findings = []
+    for i, op in enumerate(ops):
+        if op["type"] not in SCRIPT_COMMANDS:
+            continue
+        params = _params_dict(op)
+        if params is not None:
+            script = "\n".join(str(params[k]) for k in ("code", "script", "macro", "command")
+                               if k in params)
+        else:
+            script = str(op.get("params") or "")
+        script = _unescape(script)
+        for pattern, command in WORKAROUND_PATTERNS:
+            match = re.search(pattern, script, re.IGNORECASE)
+            if match:
+                findings.append(_finding([i], op["type"],
+                                         f"{match.group().strip()} is covered by {command}",
+                                         structured_command=command, pattern=pattern))
+    return findings
+
+
+def _is_id_key(key: str) -> bool:
+    return key in ("id", "ids") or key.endswith(("_id", "_ids"))
+
+
+def _target(params: dict | None):
+    """IDs take priority over name, then layer; never infer a target from nothing.
+
+    ID lists compare as sets (selection order is immaterial). These are top-level
+    target fields, not geometry parameters inside create_object.params.
+    """
+    if params is None:
+        return None
+    ids = {k: sorted(set(map(_canonical, v))) if isinstance(v, list) else v
+           for k, v in params.items() if _is_id_key(k) and v}
+    if ids:
+        return ("ids", _canonical(ids))
+    for keys in (("name", "object_name"), ("layer", "layer_name", "full_path")):
+        identity = {k: params[k] for k in keys if params.get(k)}
+        if identity:
+            return ("named", _canonical(identity))
+    return None
+
+
+def _parameter_changes(before: dict, after: dict, prefix: str = "") -> list[str] | None:
+    """Dotted leaf paths; an added dict/list is one parameter, removals disqualify."""
+    if before.keys() - after.keys():
+        return None
+    changes = []
+    for key, value in after.items():
+        path = f"{prefix}{key}"
+        if key not in before:
+            changes.append(path)
+        elif (_is_id_key(key) and isinstance(before[key], list) and isinstance(value, list)
+              and set(map(_canonical, before[key])) == set(map(_canonical, value))):
+            # Reordering the same selection is not a corrected default.
+            continue
+        elif isinstance(before[key], dict) and isinstance(value, dict):
+            nested = _parameter_changes(before[key], value, path + ".")
+            if nested is None:
+                return None
+            changes.extend(nested)
+        elif _canonical(before[key]) != _canonical(value):
+            changes.append(path)
+    return changes
+
+
+def detect_wrong_defaults(ops: list[dict]) -> list[dict]:
+    """Nearest same-command/same-target call within 3 ops adds/changes one param.
+
+    No removals or other edits are allowed. A value change may be deliberate
+    iteration, and an addition may fix an error rather than a default; WAL cannot
+    establish intent. Unknown/truncated params abstain.
+    """
+    findings = []
+    params = [_params_dict(op) for op in ops]
+    targets = [_target(p) for p in params]
+    for i, op in enumerate(ops):
+        if targets[i] is None:
+            continue
+        for j in range(i + 1, min(len(ops), i + WRONG_DEFAULT_WINDOW + 1)):
+            if ops[j]["type"] != op["type"] or targets[j] != targets[i]:
+                continue
+            changes = _parameter_changes(params[i], params[j])
+            if changes is not None and len(changes) == 1:
+                parameter = changes[0]
+                findings.append(_finding([i, j], op["type"],
+                                         f"same target corrected parameter {parameter}",
+                                         parameter=parameter))
+            # Comparing across another call on this target would double-count
+            # corrections or attribute them to a stale earlier state.
+            break
+    return findings
+
+
+def _storm_shape(value, id_value: bool = False):
+    if isinstance(value, dict):
+        return {k: _storm_shape(v, _is_id_key(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_storm_shape(v, id_value) for v in value]
+    # Typed tokens keep booleans and literal strings distinct from numbers/IDs.
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return ["number"]
+    if id_value and isinstance(value, str):
+        return ["id"]
+    return ["literal", value]
+
+
+def detect_call_storms(ops: list[dict]) -> list[dict]:
+    """Maximal consecutive runs of >=5 calls, same JSON shape except IDs/numbers.
+
+    Lists keep their lengths; strings/booleans stay literal. Unknown params and
+    batch itself are excluded. Batchability is a candidate: dependencies on
+    earlier results, polling or identical replays may require separate calls.
+    """
+    findings = []
+    params = [_params_dict(op) for op in ops]
+    shapes = [_canonical(_storm_shape(p)) if p is not None else None for p in params]
+    start = 0
+    while start < len(ops):
+        end = start + 1
+        if shapes[start] is None or ops[start]["type"] == "batch":
+            start = end
+            continue
+        while (end < len(ops) and ops[end]["type"] == ops[start]["type"]
+               and shapes[end] == shapes[start]):
+            end += 1
+        length = end - start
+        if length >= CALL_STORM_MIN_LENGTH:
+            findings.append(_finding(list(range(start, end)), ops[start]["type"],
+                                     f"{length} consecutive calls differ only in ids/numbers; use batch or a list parameter",
+                                     run_length=length))
+        start = end
+    return findings
+
+
+def classify_taxonomy(ops: list[dict]) -> dict:
+    return {
+        "failed_call": detect_failed_calls(ops),
+        "retry": detect_retries(ops),
+        "workaround": detect_workarounds(ops),
+        "wrong_default": detect_wrong_defaults(ops),
+        "call_storm": detect_call_storms(ops),
+    }
+
+
+def build_fix_list(taxonomy: dict) -> list[dict]:
+    """Rank (category, invoked command) by occurrences; ties sort by pair name."""
+    fix_types = {"failed_call": "error message", "retry": "tool", "workaround": "skill",
+                 "wrong_default": "default", "call_storm": "tool"}
+    ranked = []
+    for category, findings in taxonomy.items():
+        counts = Counter()
+        parameters = {}
+        for finding in findings:
+            command = finding["command"]
+            counts[command] += finding["count"]
+            if category == "wrong_default":
+                parameters.setdefault(command, Counter())[finding["parameter"]] += finding["count"]
+        for command, count in counts.items():
+            row = {"category": category, "command": command, "count": count,
+                   "fix_type": fix_types[category]}
+            if command in parameters:
+                row["parameters"] = dict(sorted(parameters[command].items(),
+                                                key=lambda item: (-item[1], item[0])))
+            ranked.append(row)
+    return sorted(ranked, key=lambda row: (-row["count"], row["category"], row["command"]))
+
+
+def report_data(ops: list[dict]) -> dict:
+    taxonomy = classify_taxonomy(ops)
+    return {**summarize(ops), "taxonomy": taxonomy, "fix_list": build_fix_list(taxonomy)}
+
+
+def print_taxonomy(taxonomy: dict, fix_list: list[dict]) -> None:
+    print("Where the model fought the tool (op indices are zero-based)")
+    for category, findings in taxonomy.items():
+        print(f"  {category}: {sum(f['count'] for f in findings)}")
+        for finding in findings[:TAXONOMY_EXAMPLE_LIMIT]:
+            indices = ",".join(map(str, finding["op_indices"]))
+            print(f"    op {indices}  {finding['command']}: {finding['explanation']}")
+    print("fix list")
+    for row in fix_list:
+        print(f"  {row['count']:4}  ({row['category']}, {row['command']}) -> {row['fix_type']}")
+        if row.get("parameters"):
+            print("        parameters: " + ", ".join(f"{p} ({n})" for p, n in row["parameters"].items()))
+    if not fix_list:
+        print("  none")
+    print()
 
 
 def summarize(ops: list[dict]) -> dict:
@@ -257,6 +599,9 @@ def print_report(path: Path, ops: list[dict]) -> None:
         print("  (a crash, or a command that never returned - recoverable via")
         print("   get_operation_result if the plugin is still up)")
         print()
+
+    taxonomy = classify_taxonomy(ops)
+    print_taxonomy(taxonomy, build_fix_list(taxonomy))
 
 
 # ── draft ────────────────────────────────────────────────────────────────
@@ -429,14 +774,15 @@ def find_sessions() -> list[Path]:
 
 
 def resolve_session(which: str) -> Path | None:
+    # An explicit synthetic/offline WAL works even with no plugin WAL directory.
+    p = Path(which or "")
+    if p.is_file():
+        return p
     sessions = find_sessions()
     if not sessions:
         return None
     if which in ("latest", "", None):
         return sessions[0]
-    p = Path(which)
-    if p.is_file():
-        return p
     for s in sessions:
         if s.name == which or s.stem == which:
             return s
@@ -471,6 +817,7 @@ def main() -> int:
                     help="WAL filename, path, or 'latest' (default)")
     ap.add_argument("--id", default=None, help="task id for draft")
     ap.add_argument("--out", default=None, help="write the drafted task JSON here")
+    ap.add_argument("--json", action="store_true", help="emit report as one JSON object")
     ap.add_argument("--min-objects", type=int, default=1,
                     help="ignore layers holding fewer than this many objects (default 1)")
     args = ap.parse_args()
@@ -489,7 +836,10 @@ def main() -> int:
         return 1
 
     if args.cmd == "report":
-        print_report(path, ops)
+        if args.json:
+            print(json.dumps(report_data(ops), ensure_ascii=False))
+        else:
+            print_report(path, ops)
         return 0
 
     task_id = args.id or re.sub(r"[^a-z0-9_]", "_", path.stem.lower())
