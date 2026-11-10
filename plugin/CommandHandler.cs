@@ -49,7 +49,7 @@ namespace RhinoAIBridge
         public static bool SafeMode => Mode == BridgeMode.Safe;
 
         private static readonly HashSet<string> CodeExecCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        { "execute_script", "run_python", "execute_python3", "start_script_server", "run_command" };
+        { "execute_script", "run_python", "execute_python3", "run_python3", "start_script_server", "run_command" };
 
         private static readonly HashSet<string> DestructiveCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -169,6 +169,7 @@ namespace RhinoAIBridge
                 ["lint_script"] = W(LintScript), ["get_camera_target"] = W(GetCameraTarget),
                 // Script & Undo & Logs
                 ["execute_script"] = W(ExecuteScript), ["run_python"] = W(ExecuteScript),
+                ["run_python3"] = W(RunPython3),
                 ["start_script_server"] = W(StartScriptServer),
                 ["undo"] = W(DoUndo), ["redo"] = W(DoRedo),
                 ["get_log"] = W(GetLog), ["get_log_stats"] = W(GetLogStats),
@@ -4787,6 +4788,137 @@ namespace RhinoAIBridge
             }
         }
 
+        // JSON string quoting is also valid Python string quoting for these paths:
+        // backslashes, quotes (including apostrophes), spaces and Unicode stay literal.
+        static string Python3Runner(string userPath, string resultPath) => $$"""
+            #! python3
+            import io, json, os, sys, traceback
+            _USER = {{JsonConvert.SerializeObject(userPath)}}
+            _RESULT = {{JsonConvert.SerializeObject(resultPath)}}
+            _out, _err = io.StringIO(), io.StringIO()
+            _saved = (sys.stdout, sys.stderr)
+            _rec = {"ok": True, "traceback": None, "exit_code": None}
+            sys.stdout, sys.stderr = _out, _err
+            try:
+                with open(_USER, encoding="utf-8") as _f:
+                    _src = _f.read()
+                exec(compile(_src, _USER, "exec"), {"__name__": "__main__", "__file__": _USER})
+            except SystemExit as _e:
+                _rec["exit_code"] = _e.code
+                if _e.code not in (None, 0):
+                    _rec["ok"] = False
+                    _rec["traceback"] = "SystemExit: %r" % (_e.code,)
+            except BaseException:
+                _rec["ok"] = False
+                _t, _v, _tb = sys.exc_info()
+                # Omit the runner's exec frame; start at the user's script.
+                _rec["traceback"] = "".join(traceback.format_exception(_t, _v, _tb.tb_next if _tb else None))
+            finally:
+                sys.stdout = _saved[0]
+                sys.stderr = _saved[1]
+            _rec["stdout"] = _out.getvalue()
+            _rec["stderr"] = _err.getvalue()
+            with open(_RESULT + ".tmp", "w", encoding="utf-8") as _f:
+                json.dump(_rec, _f)
+            os.replace(_RESULT + ".tmp", _RESULT)
+            """;
+
+        JObject RunPython3(JObject p)
+        {
+            if (p["code"]?.Type != JTokenType.String)
+                return Err("code must be a string", "INVALID_REQUEST");
+            if (p["keep_script"] != null && p["keep_script"].Type != JTokenType.Boolean)
+                return Err("keep_script must be a boolean", "INVALID_REQUEST");
+            if (Doc == null) return Err("No active document", "RHINO_NOT_RUNNING");
+
+            bool keep = p["keep_script"]?.ToObject<bool>() ?? false;
+            string work = Path.Combine(Path.GetTempPath(), "rhino-py3-" + Guid.NewGuid().ToString("N"));
+            string userPath = Path.Combine(work, "script.py");
+            string runnerPath = Path.Combine(work, "run.py");
+            string resultPath = Path.Combine(work, "result.json");
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var captured = Array.Empty<string>();
+            JObject result;
+            uint undo = 0;
+            try
+            {
+                Directory.CreateDirectory(work);
+                // No BOM before the shebang: Rhino 8 selects CPython from the FIRST line.
+                var utf8 = new UTF8Encoding(false);
+                File.WriteAllText(userPath, p["code"].ToString(), utf8);
+                File.WriteAllText(runnerPath, Python3Runner(userPath, resultPath), utf8);
+                if (_atomicBatchDepth == 0) undo = Doc.BeginUndoRecord("AI: Python 3");
+
+                bool wasCapturing = RhinoApp.CommandWindowCaptureEnabled;
+                int captureStart = (RhinoApp.CapturedCommandWindowStrings(!wasCapturing) ?? Array.Empty<string>()).Length;
+                if (!wasCapturing) captureStart = 0;
+                Exception runError = null;
+                try
+                {
+                    RhinoApp.CommandWindowCaptureEnabled = true;
+                    // Dispatch already runs on the UI thread. Run synchronously; neither
+                    // the command's return value nor its console output proves success.
+                    RhinoApp.RunScript("_-ScriptEditor _Run \"" + runnerPath + "\"", false);
+                }
+                catch (Exception e) { runError = e; }
+                finally
+                {
+                    try
+                    {
+                        captured = (RhinoApp.CapturedCommandWindowStrings(!wasCapturing) ?? Array.Empty<string>())
+                            .Skip(captureStart)
+                            .SelectMany(s => s.Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.None))
+                            .TakeLast(40).ToArray();
+                    }
+                    finally { RhinoApp.CommandWindowCaptureEnabled = wasCapturing; }
+                    RedrawScope.Mark();
+                }
+
+                if (!File.Exists(resultPath))
+                {
+                    result = Err("Script Editor returned without a CPython result file.", "PY3_NO_RESULT",
+                        new JObject { ["command_window"] = new JArray(captured) });
+                    if (runError != null) result["diagnostics"]["run_error"] = runError.Message;
+                }
+                else
+                {
+                    var record = JObject.Parse(File.ReadAllText(resultPath, Encoding.UTF8));
+                    bool ok = record["ok"]?.ToObject<bool>() == true;
+                    string stdout = record["stdout"]?.ToString() ?? "";
+                    string stderr = record["stderr"]?.ToString() ?? "";
+                    const int outputCap = 50_000;
+                    result = ok ? Ok() : Err("The script raised inside Rhino - see traceback.", "PY3_SCRIPT_ERROR");
+                    result["stdout"] = stdout.Length > outputCap ? stdout[..outputCap] : stdout;
+                    result["stderr"] = stderr.Length > outputCap ? stderr[..outputCap] : stderr;
+                    if (stdout.Length > outputCap || stderr.Length > outputCap) result["output_truncated"] = true;
+                    if (!ok) result["traceback"] = record["traceback"];
+                    if (record["exit_code"] != null && record["exit_code"].Type != JTokenType.Null)
+                        result["exit_code"] = record["exit_code"];
+                }
+            }
+            catch (Exception e)
+            {
+                result = Err($"Failed to run CPython: {e.Message}", "PY3_EXECUTION_FAILED",
+                    new JObject { ["command_window"] = new JArray(captured) });
+            }
+            finally
+            {
+                try { if (undo > 0) Doc.EndUndoRecord(undo); }
+                finally
+                {
+                    if (!keep)
+                    {
+                        try { if (Directory.Exists(work)) Directory.Delete(work, true); }
+                        catch (Exception e) { AIBridgeLogger.Log(LogLevel.WARN, "Python3", $"Temp cleanup failed: {e.Message}"); }
+                    }
+                }
+            }
+            result["engine"] = "CPython 3 (in-process)";
+            result["elapsed_ms"] = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
+            if (keep && File.Exists(userPath)) result["script_path"] = userPath;
+            return result;
+        }
+
         JObject ExecuteScript(JObject p)
         {
             string code = p["code"]?.ToString();
@@ -5342,7 +5474,7 @@ namespace RhinoAIBridge
                           ("object_count", selectedCount), ("via", "FileIO"));
             }
 
-            string cmd = $"-_Export \"{path}\" _Enter _Enter";
+            string cmd = $"_-Export \"{path}\" _Enter _Enter";
             bool ok = RhinoApp.RunScript(cmd, false);
             Doc.Objects.UnselectAll();
             bool fileWritten = ok && File.Exists(path);
