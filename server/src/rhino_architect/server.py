@@ -4,7 +4,7 @@
 """Rhino AI Bridge MCP Server.
 
 Key properties:
-  - Lean responses (dicts -> FastMCP -> orjson on wire)
+  - Lean responses (dicts -> MCPServer -> orjson on wire)
   - scene_version etag surfaced on every response (cache key for the model)
   - Atomic batches + reference resolution ($1.object_ids[0] chaining)
   - Architect intelligence layer (massing, floors, core, facade, schedules)
@@ -36,10 +36,16 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
-import mcp.types as mcp_types
-from mcp.server.fastmcp import Context, FastMCP, Image
+from mcp.server.mcpserver import (
+    Context,
+    Elicit,
+    ElicitationResult,
+    Image,
+    MCPServer,
+    Resolve,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from rhino_architect.protocol import (
@@ -172,7 +178,9 @@ _RAB_BOOTSTRAP = (
     "    print('[rab] helper import failed: %s' % _raberr)\n"
 )
 
-mcp = FastMCP("RhinoAIBridge")
+# SDK v2: everything by keyword (the positional order changed), and version= or the
+# server reports an empty version in serverInfo.
+mcp = MCPServer(name="RhinoAIBridge", version=_VERSION)
 
 
 # Helpers --------------------------------------------------
@@ -194,18 +202,39 @@ except ValueError:
     _SLOW_CALL_MS = 5000
 
 
-# Elicitation: confirm destructive operations with the human -------------------
+# Confirmations: ask the human before destructive operations ---------------------
 # WHY: the server knows the blast radius and the model does not. The model sends
 # delete_objects(["all"]) without knowing that resolves to 842 objects including
 # hidden ones; restore_checkpoint silently discards everything built since the save.
 # A generic ask_user tool would add little - the model can already ask in chat. So
-# elicitation is used only where the SERVER has the missing fact, and it quotes it.
+# confirmation is used only where the SERVER has the missing fact, and it quotes it.
 #
-# Rules:
-#   - a client without the elicitation capability behaves exactly as before
-#   - declined / cancelled / timed out -> the operation does NOT run
-#   - a client that CLAIMED the capability but failed to ask -> also does not run
-#     (fail closed: it said it could check with the human, so do not guess)
+# Two kinds of client, and both must be protected:
+#   1. A client that CAN elicit (either protocol era): the human is asked, quoting the
+#      facts. The human's answer is authoritative - a model-supplied confirm=true does
+#      NOT skip the question. Declined / cancelled / timed out -> the operation does NOT
+#      run. A client that CLAIMED the capability but failed to ask -> also does not run
+#      (fail closed: it said it could check with the human, so do not guess).
+#   2. A client that CANNOT elicit (the user's own client): the first call of a large
+#      delete / any restore does not run. It returns needs_confirmation with the dry-run
+#      facts and the model must re-call with confirm=true, which it should only do if
+#      that matches what the user asked for. The model is the only channel left to the
+#      human, so the model is the back-channel here. (Before v4.17 such clients got NO
+#      check at all.)
+#
+# Era mechanics (SDK v2 serves both from one MCPServer):
+#   - 2026-07-28: stateless, no initialize. Elicitation is a Multi Round-Trip Request:
+#     the resolver returns Elicit(...), the SDK answers the tools/call with an
+#     InputRequiredResult, the client asks its user and retries with input_responses.
+#     The resolver body re-runs each round; the SDK remembers the answer in request_state.
+#   - <= 2025-11-25: ctx.elicit is a server->client request over the back-channel. We
+#     make that call ourselves inside the resolver (not via Elicit) so we keep the
+#     timeout and the fail-closed CONFIRMATION_FAILED mapping; letting the SDK do it
+#     would turn a client failure into a protocol error instead of a refusal.
+#   - A legacy client WITHOUT the elicitation capability must never reach the SDK's
+#     resolver machinery: it raises MISSING_REQUIRED_CLIENT_CAPABILITY (a protocol
+#     error) for an Elicit marker. We check the capability first and return a plain
+#     _Gate instead, so that path is an ordinary tool result.
 # This guards the structured tools only. execute_script can still delete anything:
 # it is a safety net for the common path, not a security boundary.
 
@@ -221,20 +250,50 @@ class _Confirmation(BaseModel):
     confirm: bool = Field(description="Tick to go ahead. Leave unticked to cancel.")
 
 
+class _Gate:
+    """What a confirmation resolver decided when it did not hand an Elicit to the SDK.
+
+    action: 'run'    - nothing to confirm, or already confirmed: go ahead
+            'refuse' - do not run; `response` (if set) is what to return to the model
+    verdict: how the confirmation went ('accepted', 'declined', 'cancelled', 'error',
+             'model_confirmed', 'needs_confirmation') or None if nothing was asked
+    """
+
+    def __init__(self, action: str, response: Optional[dict] = None, verdict: Optional[str] = None):
+        self.action = action
+        self.response = response
+        self.verdict = verdict
+
+
 def _client_can_elicit(ctx: Any) -> bool:
+    """True when the connected client declared form elicitation (either era).
+
+    ctx.client_capabilities is filled from `initialize` on 2025-11-25 and from the
+    per-request _meta on 2026-07-28. A bare `elicitation: {}` counts as form support;
+    url-only does not (same rule the SDK's own resolver applies).
+    """
     if ctx is None:
         return False
     try:
-        return bool(ctx.session.check_client_capability(
-            mcp_types.ClientCapabilities(elicitation=mcp_types.ElicitationCapability())))
+        caps = ctx.client_capabilities
+        e = caps.elicitation if caps is not None else None
+        return e is not None and (e.form is not None or e.url is None)
     except Exception:
         return False
 
 
-async def _confirm(ctx: Any, message: str) -> str:
-    """Ask the human. Returns 'accepted', 'declined', 'cancelled', 'unsupported' or 'error'."""
-    if not _client_can_elicit(ctx):
-        return "unsupported"
+def _is_modern_era(ctx: Any) -> bool:
+    """True on 2026-07-28+, where elicitation must ride InputRequiredResult."""
+    try:
+        v = ctx.protocol_version
+        return bool(v) and v >= "2026-07-28"   # ISO dates compare correctly as strings
+    except Exception:
+        return False
+
+
+async def _confirm_legacy(ctx: Any, message: str) -> str:
+    """Ask over the 2025-11-25 back-channel.
+    Returns 'accepted', 'declined', 'cancelled' or 'error'."""
     try:
         res = await asyncio.wait_for(ctx.elicit(message=message, schema=_Confirmation),
                                      timeout=_CONFIRM_TIMEOUT_S)
@@ -248,13 +307,110 @@ async def _confirm(ctx: Any, message: str) -> str:
     return "declined" if res.action == "decline" else "cancelled"
 
 
+def _decide(outcome: Any) -> tuple[bool, Optional[str], Optional[dict]]:
+    """Normalise what the SDK injected for a resolved parameter.
+
+    Returns (may_run, verdict, response_if_refused). Anything unrecognised refuses:
+    this is a safety gate, so surprises fail closed.
+    """
+    data = getattr(outcome, "data", None)
+    if isinstance(data, _Gate):
+        return data.action == "run", data.verdict, data.response
+    action = getattr(outcome, "action", None)
+    if action == "accept" and isinstance(data, _Confirmation):
+        return (True, "accepted", None) if data.confirm else (False, "declined", None)
+    if action == "decline":
+        return False, "declined", None
+    return False, "cancelled", None
+
+
+async def _ask_or_gate(ctx: Any, message: str, *, confirm: bool, needs_confirmation: dict) -> Any:
+    """Shared tail of both resolvers: the operation IS risky, so choose how to confirm.
+
+    Returns an Elicit marker (modern era, client can elicit), or a _Gate.
+    """
+    if _client_can_elicit(ctx):
+        if _is_modern_era(ctx):
+            return Elicit(message, _Confirmation)          # SDK turns this into MRTR
+        verdict = await _confirm_legacy(ctx, message)
+        return _Gate("run" if verdict == "accepted" else "refuse", verdict=verdict)
+    # The client cannot ask the human. The model is the only channel left.
+    if confirm:
+        return _Gate("run", verdict="model_confirmed")
+    return _Gate("refuse", response=needs_confirmation, verdict="needs_confirmation")
+
+
+def _needs_confirmation(what: str, facts: dict, consequence: str) -> dict:
+    return {
+        "status": "needs_confirmation",
+        "error_code": "CONFIRMATION_REQUIRED",
+        "message": f"Not done yet: {what} needs the user's go-ahead. Nothing has changed.",
+        **facts,
+        "hint": (f"{consequence} Re-call with confirm=true ONLY if this matches what the user "
+                 "asked for. If the user did not ask to remove this much, ask them in chat "
+                 "first and do not retry until they answer."),
+    }
+
+
+async def _delete_gate(params: DeleteInput, ctx: Context) -> Any:
+    """Resolver for delete_objects: decide whether, and how, to ask."""
+    if _CONFIRM_DELETE_OVER <= 0:
+        return _Gate("run")
+    can_elicit = _client_can_elicit(ctx)
+    if params.confirm and not can_elicit:
+        # The model vouches for it and no human channel exists: skip the dry run.
+        return _Gate("run", verdict="model_confirmed")
+    payload = params.model_dump(exclude={"confirm"})
+    # Count with the plugin's own dry run: the SAME selector resolution the delete
+    # uses, so the number the user sees is the number that would go.
+    preview = await _exec_simple("delete_objects", {**payload, "dry_run": True})
+    if preview.get("status") != "ok":
+        return _Gate("refuse", response=preview)
+    n = int(preview.get("count") or 0)
+    wipes_scene = any(str(s).strip().lower() == "all" for s in params.object_ids)
+    if not (n >= _CONFIRM_DELETE_OVER or (wipes_scene and n > 0)):
+        return _Gate("run")
+    layers = sorted({str(o.get("layer") or "") for o in preview.get("would_delete") or []} - {""})
+    where = (f" on {len(layers)} layer(s): " + ", ".join(layers[:6])
+             + (" ..." if len(layers) > 6 else "")) if layers else ""
+    scope = "the ENTIRE scene" if wipes_scene else ", ".join(params.object_ids[:3])
+    message = f"Delete {n} object(s) - {scope}{where}?"
+    facts = {"would_delete_count": n,
+             "scope": "entire scene" if wipes_scene else list(params.object_ids),
+             "layers": layers}
+    return await _ask_or_gate(
+        ctx, message, confirm=params.confirm,
+        needs_confirmation=_needs_confirmation(
+            f"deleting {n} object(s) ({scope}{where})", facts,
+            f"This would delete {n} object(s)."))
+
+
+async def _restore_gate(name: str, confirm: bool, ctx: Context) -> Any:
+    """Resolver for restore_checkpoint: a restore always replaces the whole scene."""
+    can_elicit = _client_can_elicit(ctx)
+    if confirm and not can_elicit:
+        return _Gate("run", verdict="model_confirmed")
+    summary = await _exec_simple("query_scene", {"scope": "summary"})
+    n = summary.get("total_objects")
+    current = f"the current scene ({n} objects)" if isinstance(n, int) else "the current scene"
+    message = (f"Restore checkpoint '{name}'? This replaces {current}; anything built "
+               "since that checkpoint is lost unless you save a new checkpoint first.")
+    facts = {"checkpoint": name, "current_object_count": n if isinstance(n, int) else None}
+    return await _ask_or_gate(
+        ctx, message, confirm=confirm,
+        needs_confirmation=_needs_confirmation(
+            f"restoring checkpoint '{name}' (replaces {current})", facts,
+            "Restoring discards everything built since that checkpoint."))
+
+
 def _client_report(ctx: Any) -> dict:
     """What the CONNECTED MCP client supports, as declared - not inferred.
 
     Both v4.16 features depend on the client, and both fail invisibly without it:
-    - elicitation needs the client to declare the capability at initialize, or
-      confirmations are skipped (by design - deletes then behave as before)
-    - progress needs the client to attach a progressToken to each tool call. The SDK's
+    - elicitation needs the client to declare the capability (at initialize on
+      2025-11-25, in every request's _meta on 2026-07-28). Without it, large deletes
+      and restores need an explicit confirm=true re-call from the model.
+    - progress needs the client to attach a progress token to each tool call. The SDK's
       report_progress silently returns without one, so the plugin's frames arrive and
       are dropped, and the user sees nothing.
     Found necessary when a live delete in a real client ran with no dialog and
@@ -264,22 +420,31 @@ def _client_report(ctx: Any) -> dict:
     if ctx is None:
         return {"known": False}
     try:
+        out["mcp_protocol"] = ctx.protocol_version
+    except Exception:
+        pass
+    try:
+        # Legacy: from `initialize`. Modern: synthesised from the per-request _meta
+        # envelope, and absent when the client sent no clientInfo.
         cp = ctx.session.client_params
-        if cp is not None:
-            out["name"] = cp.clientInfo.name
-            out["version"] = cp.clientInfo.version
-            out["mcp_protocol"] = cp.protocolVersion
+        if cp is not None and cp.client_info is not None:
+            out["name"] = cp.client_info.name
+            out["version"] = cp.client_info.version
     except Exception:
         pass
     out["elicitation"] = _client_can_elicit(ctx)
     try:
         meta = ctx.request_context.meta
-        out["sends_progress_token"] = bool(meta is not None and meta.progressToken is not None)
+        # Legacy requests arrive with the SDK's snake_case key; a raw 2026-07-28 JSON-RPC
+        # request carries the wire name. Accept both, never a bare bool (True aliases 1).
+        tok = None if meta is None else meta.get("progress_token", meta.get("progressToken"))
+        out["sends_progress_token"] = tok is not None and not isinstance(tok, bool)
     except Exception:
         out["sends_progress_token"] = False
     out["meaning"] = (
-        ("Delete/restore confirmations WILL be shown. " if out["elicitation"] else
-         "No elicitation: large deletes and restores run without a confirmation. ")
+        ("Delete/restore confirmations WILL be shown to the user. " if out["elicitation"] else
+         "No elicitation: large deletes and restores return needs_confirmation first and run "
+         "only when re-called with confirm=true. ")
         + ("Long operations will show live progress." if out["sends_progress_token"] else
            "No progress token on this call: live progress will not be visible in this client.")
     )
@@ -331,10 +496,10 @@ def _progress_bridge(ctx: Any) -> Any:
 async def _exec_simple(command: str, params: dict[str, Any], ctx: Any = None) -> dict:
     """Execute a command and return the raw result dict.
 
-    Returns dict, not str: FastMCP serializes once on the way out.
+    Returns dict, not str: MCPServer serializes once on the way out.
     Phase 2: surfaces scene_version on every response so the model can use it as
     an etag for caching scene queries between turns.
-    ctx: when a tool declares a FastMCP Context, progress frames from the plugin are
+    ctx: when a tool declares a MCPServer Context, progress frames from the plugin are
     forwarded to the client as MCP progress notifications (protocol 5.1). Optional
     everywhere - a plugin without the "progress" feature simply never emits one.
     """
@@ -386,7 +551,7 @@ def _reattach_binary_image(result: dict) -> dict:
     """Re-encode protocol-5 binary image frames as base64, recursively.
 
     Raw bytes arrive out-of-band (flag 0x02) to avoid base64 inflation on the wire.
-    They MUST be converted before the dict reaches FastMCP, which can only serialize
+    They MUST be converted before the dict reaches MCPServer, which can only serialize
     JSON types. Batches need the recursive walk: protocol.send_batch shortcuts a
     single non-atomic command to a direct send, so an image can surface either at the
     top level or nested inside results[].
@@ -671,7 +836,7 @@ async def _exec_batch(
         result = dict(resp.result) if resp.result else {}
         # A single non-atomic sub-command is sent as a direct command, so an
         # image-returning op (capture, section_preview) can bring back a binary
-        # frame here too. Without this the raw bytes reach FastMCP and blow up
+        # frame here too. Without this the raw bytes reach MCPServer and blow up
         # serialization with "invalid utf-8 sequence".
         _reattach_binary_image(result)
         result.setdefault("status", resp.status)
@@ -1038,6 +1203,7 @@ class SemanticSelectInput(BaseModel):
 class DeleteInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     object_ids: list[str] = Field(..., description="GUIDs to delete, or selectors: 'all', 'by_layer:Layer', 'by_name:Pattern', 'selected'.")
+    confirm: bool = Field(False, description="Only set true after a needs_confirmation response, and only if the user really asked to delete this much. Ignored when the user is asked directly.")
 
 
 class CameraViewInput(BaseModel):
@@ -2338,32 +2504,25 @@ async def boolean_operation(params: BooleanInput) -> dict:
 
 
 @mcp.tool(name="delete_objects", annotations=WR)
-async def delete_objects(params: DeleteInput, ctx: Context = None) -> dict:
+async def delete_objects(
+    params: DeleteInput,
+    ctx: Context = None,
+    gate: Annotated[ElicitationResult[_Confirmation], Resolve(_delete_gate)] = None,
+) -> dict:
     """Delete objects by GUID or selector string: 'all', 'by_layer:Layer', 'by_name:Pattern', 'selected'.
 
     Large deletes (RHINO_CONFIRM_DELETE_OVER, default 25 objects) and anything under
-    'all' ask the user to confirm first when the client supports it. If the response
-    has status 'cancelled', the user said no - do not retry; ask them in chat."""
-    payload = params.model_dump()
-    verdict = None
-    if _CONFIRM_DELETE_OVER > 0 and _client_can_elicit(ctx):
-        # Count with the plugin's own dry run: the SAME selector resolution the delete
-        # uses, so the number the user sees is the number that would go.
-        preview = await _exec_simple("delete_objects", {**payload, "dry_run": True})
-        if preview.get("status") != "ok":
-            return preview
-        n = int(preview.get("count") or 0)
-        wipes_scene = any(str(s).strip().lower() == "all" for s in params.object_ids)
-        if n >= _CONFIRM_DELETE_OVER or (wipes_scene and n > 0):
-            layers = sorted({str(o.get("layer") or "") for o in preview.get("would_delete") or []} - {""})
-            where = (f" on {len(layers)} layer(s): " + ", ".join(layers[:6])
-                     + (" ..." if len(layers) > 6 else "")) if layers else ""
-            scope = "the ENTIRE scene" if wipes_scene else ", ".join(params.object_ids[:3])
-            verdict = await _confirm(ctx, f"Delete {n} object(s) - {scope}{where}?")
-            if verdict != "accepted":
-                return _not_confirmed(verdict, f"deleting {n} object(s)")
-    result = await _exec_simple("delete_objects", payload)
-    if verdict:
+    'all' need the user's go-ahead. If the client can ask the user, it does. If it
+    cannot, the first call returns status 'needs_confirmation' with the facts: re-call
+    with confirm=true only if that matches what the user asked for, otherwise ask them
+    in chat. Status 'cancelled' means the user said no - do not retry; ask them in chat."""
+    may_run, verdict, response = _decide(gate)
+    if not may_run:
+        if response is not None:
+            return response
+        return _not_confirmed(verdict or "cancelled", "deleting these objects")
+    result = await _exec_simple("delete_objects", params.model_dump(exclude={"confirm"}))
+    if verdict in ("accepted", "model_confirmed"):
         result["confirmation"] = verdict
     return result
 
@@ -3478,28 +3637,31 @@ async def save_checkpoint(name: str) -> dict:
 
 
 @mcp.tool(name="restore_checkpoint", annotations=WR)
-async def restore_checkpoint(name: str, ctx: Context = None) -> dict:
+async def restore_checkpoint(
+    name: str,
+    confirm: bool = False,
+    ctx: Context = None,
+    gate: Annotated[ElicitationResult[_Confirmation], Resolve(_restore_gate)] = None,
+) -> dict:
     """Restore the model to a previously saved checkpoint.
 
     WARNING: This replaces all current geometry with the checkpoint state.
     Save a new checkpoint first if you want to preserve current work.
-    When the client supports it, the user is asked to confirm first; status
-    'cancelled' means they said no - do not retry, ask them in chat.
+    The user must agree first. If the client can ask them, it does; status
+    'cancelled' means they said no - do not retry, ask them in chat. If it cannot,
+    the first call returns 'needs_confirmation' with the current object count:
+    re-call with confirm=true only if the user asked for this restore.
 
     name: checkpoint name (from save_checkpoint)
+    confirm: set true only after needs_confirmation, and only if the user wants it
     """
-    verdict = None
-    if _client_can_elicit(ctx):
-        summary = await _exec_simple("query_scene", {"scope": "summary"})
-        n = summary.get("total_objects")
-        current = f"the current scene ({n} objects)" if isinstance(n, int) else "the current scene"
-        verdict = await _confirm(
-            ctx, f"Restore checkpoint '{name}'? This replaces {current}; anything built "
-                 "since that checkpoint is lost unless you save a new checkpoint first.")
-        if verdict != "accepted":
-            return _not_confirmed(verdict, f"restoring checkpoint '{name}'")
+    may_run, verdict, response = _decide(gate)
+    if not may_run:
+        if response is not None:
+            return response
+        return _not_confirmed(verdict or "cancelled", f"restoring checkpoint '{name}'")
     result = await _exec_simple("restore_checkpoint", {"name": name})
-    if verdict:
+    if verdict in ("accepted", "model_confirmed"):
         result["confirmation"] = verdict
     return result
 
@@ -3770,7 +3932,7 @@ def _flatten_tool_schemas() -> int:
     try:
         tools = mcp._tool_manager._tools
     except AttributeError:
-        logger.warning("FastMCP tool registry not found - schemas left as-is.")
+        logger.warning("MCPServer tool registry not found - schemas left as-is.")
         return 0
     changed = 0
     for tool in tools.values():
@@ -3790,12 +3952,12 @@ def _flatten_tool_schemas() -> int:
 def _exposed_tool_count() -> int:
     try:
         return len(mcp._tool_manager._tools)
-    except AttributeError:  # FastMCP internals moved - fall back to "unknown"
+    except AttributeError:  # MCPServer internals moved - fall back to "unknown"
         return -1
 
 
 def _apply_tool_profile() -> str:
-    """Prune the FastMCP tool registry down to the selected profile.
+    """Prune the MCPServer tool registry down to the selected profile.
 
     Anything pruned here is still executable through `batch` (the plugin dispatch
     table is unaffected) and is documented in the rhino://capabilities resource.
@@ -3811,7 +3973,7 @@ def _apply_tool_profile() -> str:
     try:
         tools = mcp._tool_manager._tools
     except AttributeError:
-        logger.warning("FastMCP tool registry not found - exposing all tools (profile ignored).")
+        logger.warning("MCPServer tool registry not found - exposing all tools (profile ignored).")
         return "full"
     unknown = allowed - set(tools)
     if unknown:  # typo guard: profile names must match registered tools
