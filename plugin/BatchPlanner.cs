@@ -38,6 +38,7 @@ namespace RhinoAIBridge
                 {
                     step["status"] = "warning"; step["reason"] = $"unknown command '{type}'";
                     warnings.Add($"step {i+1}: unknown '{type}'");
+                    step["alternatives"] = ResultSuggestions.Closest(type, knownCommands.Keys.Append("batch"));
                 }
                 else
                 {

@@ -239,9 +239,15 @@ def _pick_download_entry(downloads: list[dict], resolution: str) -> dict | None:
 
     for attr in ordered:
         if attr in attr_map:
+            from rhino_architect.results import record_adjustment
+            record_adjustment("resolution", resolution, attr.split("-")[0], "Requested material resolution unavailable; chose available download")
             return attr_map[attr]
 
-    return downloads[0] if downloads else None
+    if downloads:
+        from rhino_architect.results import record_adjustment
+        record_adjustment("resolution", resolution, downloads[0].get("attribute", "unknown").split("-")[0], "Requested material resolution unavailable; chose first available download")
+        return downloads[0]
+    return None
 
 
 def _map_files_to_slots(extracted_files: list[Path]) -> dict[str, str]:

@@ -234,6 +234,59 @@ namespace RhinoAIBridge
 
         public JObject Dispatch(JObject cmd)
         {
+            // Armed here on the UI thread, with a fresh scope for EACH batch child.
+            var supplied = cmd["params"] as JObject ?? new JObject();
+            using var adjustments = AdjustmentCollector.Begin(supplied);
+            if (supplied["timeout_seconds"] != null)
+                AdjustmentCollector.ClampParam(supplied, "timeout_seconds", 60, 5, 600);
+            var result = DispatchCore(cmd);
+            AddErrorContext(result, supplied);
+            return adjustments.Complete(result);
+        }
+
+        private JObject UnknownCommand(string type)
+        {
+            var result = Err($"Unknown command: {type}", "UNKNOWN_COMMAND");
+            result["alternatives"] = ResultSuggestions.Closest(type, _commands.Keys.Append("batch"));
+            result["retry_hint"] = "Use a suggested command name or call list_commands.";
+            return result;
+        }
+
+        private void AddErrorContext(JObject result, JObject p)
+        {
+            if (result?["status"]?.ToString() != "error") return;
+            string code = result["error_code"]?.ToString();
+            string message = result["message"]?.ToString() ?? "";
+            if (code == "LAYER_NOT_FOUND")
+            {
+                string requested = p["layer"]?.ToString() ?? p["layer_name"]?.ToString() ?? p["name"]?.ToString();
+                if (requested == null)
+                    {
+                    var quoted = Regex.Match(message, "Layer '([^']+)'", RegexOptions.IgnoreCase);
+                    requested = quoted.Success ? quoted.Groups[1].Value : message.Split(':').Last().Trim();
+                }
+                result["alternatives"] = ResultSuggestions.Closest(requested,
+                    Doc.Layers.Where(l => !l.IsDeleted).Select(l => l.FullPath), layers: true);
+            }
+            if (code == "OBJECT_NOT_FOUND")
+            {
+                var requested = new List<string>();
+                foreach (var prop in p.Properties())
+                {
+                    if (prop.Name == "id" || prop.Name.EndsWith("_id") || prop.Name == "object_id_a" || prop.Name == "object_id_b") requested.Add(prop.Value.ToString());
+                    if (prop.Name.EndsWith("_ids") && prop.Value is JArray ids) requested.AddRange(ids.Select(t => t.ToString()));
+                }
+                var explicitIds = requested.Distinct().Where(id => !id.Contains(':') && id != "all" && id != "selected" && id != "last_created").ToList();
+                var missing = explicitIds.Where(id => !Guid.TryParse(id, out var guid) || Doc.Objects.FindId(guid) == null).ToList();
+                result["missing_ids"] = new JArray(missing);
+                result["found_count"] = explicitIds.Count - missing.Count;
+                result["message"] = (result["message"]?.ToString() ?? "Objects not found")
+                    + $"; found {explicitIds.Count - missing.Count} of {explicitIds.Count} supplied ids; missing: {string.Join(", ", missing)}";
+            }
+        }
+
+        private JObject DispatchCore(JObject cmd)
+        {
             string type = cmd["type"]?.ToString() ?? "";
 
             if (CodeExecCommands.Contains(type) && Mode != BridgeMode.Developer)
@@ -246,7 +299,7 @@ namespace RhinoAIBridge
             {
                 return DispatchBatch(cmd);
             }
-            return _commands.TryGetValue(type, out var h) ? h(p) : Err($"Unknown command: {type}");
+            return _commands.TryGetValue(type, out var h) ? h(p) : UnknownCommand(type);
         }
 
         // --- Phase 3: atomic batches + reference resolution --------------------------------------------------
@@ -634,8 +687,8 @@ namespace RhinoAIBridge
         {
             var views = (p["views"] as JArray)?.Select(v => v.ToString().ToLowerInvariant()).ToList()
                         ?? new List<string> { "n", "s", "e", "w", "plan", "hero" };
-            int w = p["width"]?.ToObject<int>() ?? 1200;
-            int h = p["height"]?.ToObject<int>() ?? 800;
+            int w = AdjustmentCollector.IntParam(p, "width", 1200);
+            int h = AdjustmentCollector.IntParam(p, "height", 800);
             string mode = p["display_mode"]?.ToString();
 
             // What to FRAME on: everything, minus excluded layers.
@@ -891,6 +944,9 @@ namespace RhinoAIBridge
                                 + "the helper API instead of guessing names.",
                 "LAYER_NOT_FOUND" => "Use list_layers or pass the full Parent::Child layer path.",
                 "OBJECT_NOT_FOUND" => "Call query_scene/list_objects again and use the current object id.",
+                "CHECKPOINT_NOT_FOUND" => "Call list_checkpoints and choose an existing checkpoint name, or save_checkpoint first.",
+                "GROUP_NOT_FOUND" => "Call get_groups and use an existing group name or group_index.",
+                "FILE_NOT_FOUND" => "Supply the path of an existing file accessible to Rhino.",
                 "NOT_A_CURVE" => "Pass a curve id, or create/extract a curve first.",
                 "NOT_A_BREP" => "Pass a Brep or polysurface id for this operation.",
                 "CAPTURE_FAILED" => "Try smaller dimensions, a lighter display mode, or wireframe=true.",
@@ -906,49 +962,24 @@ namespace RhinoAIBridge
         {
             var diag = new JObject { ["exception_type"] = e.GetType().Name };
             if (!string.IsNullOrEmpty(commandName)) diag["command"] = commandName;
-            return Err(e.Message, ClassifyErrorCode(e), diag);
+            return Err(e.Message, commandName == "Script" ? "SCRIPT_ERROR" : ClassifyErrorCode(e), diag);
         }
 
-        // A Python-level mistake in a script is NOT a geometry problem. Telling the
-        // caller "this is usually a geometry validity issue" for a NameError sent
-        // real sessions off debugging the wrong thing - a misleading hint is worse
-        // than no hint. (field report v4.11)
-        static readonly string[] PythonErrorMarkers =
-        {
-            "is not defined", "invalid syntax", "has no attribute", "unexpected indent",
-            "not callable", "takes exactly", "takes no arguments", "cannot import",
-            "unsupported operand", "object is not", "unexpected token", "IndentationError",
-        };
-
+        // Script exceptions need a code fix, not a scene-object lookup.
         static readonly HashSet<string> PythonExceptionTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "UnboundNameException", "SyntaxErrorException", "MissingMemberException",
             "ArgumentTypeException", "ImportException", "IndentationException",
         };
 
-        static bool LooksLikeScriptError(Exception e)
-        {
-            if (e == null) return false;
-            if (PythonExceptionTypes.Contains(e.GetType().Name)) return true;
-            var m = e.Message ?? "";
-            foreach (var marker in PythonErrorMarkers)
-                if (m.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0) return true;
-            return false;
-        }
-
         static string ClassifyErrorCode(Exception e)
         {
-            var m = e.Message ?? "";
-            if (LooksLikeScriptError(e)) return "SCRIPT_ERROR";
+            if (PythonExceptionTypes.Contains(e.GetType().Name)) return "SCRIPT_ERROR";
+            if (e is FileNotFoundException) return "FILE_NOT_FOUND";
+            if (e is DirectoryNotFoundException) return "INVALID_PATH";
             // A JSON conversion failure is a caller/parameter problem, never geometry.
             if (e is Newtonsoft.Json.JsonException) return "INVALID_REQUEST";
             if (e is FormatException || e is ArgumentException) return "INVALID_REQUEST";
-            if (m.IndexOf("not found", StringComparison.OrdinalIgnoreCase) >= 0) return "OBJECT_NOT_FOUND";
-            if (m.IndexOf("not a curve", StringComparison.OrdinalIgnoreCase) >= 0) return "NOT_A_CURVE";
-            if (m.IndexOf("not a brep", StringComparison.OrdinalIgnoreCase) >= 0) return "NOT_A_BREP";
-            if (m.IndexOf("layer", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                m.IndexOf("not", StringComparison.OrdinalIgnoreCase) >= 0) return "LAYER_NOT_FOUND";
-            if (m.IndexOf("capture", StringComparison.OrdinalIgnoreCase) >= 0) return "CAPTURE_FAILED";
             return "COMMAND_FAILED";
         }
 
@@ -1000,7 +1031,7 @@ namespace RhinoAIBridge
             var policy = p?["checkpoint"]?.ToString();
             if (string.IsNullOrWhiteSpace(policy))
                 policy = p?["auto_checkpoint"]?.ToObject<bool>() == false ? "off" : "auto";
-            return policy.Trim().ToLowerInvariant();
+            return AdjustmentCollector.Supplied(p, "checkpoint", policy.Trim().ToLowerInvariant(), "Canonical checkpoint policy");
         }
 
         JObject SaveAutoCheckpoint(string operation, string policy = "auto")
@@ -1174,6 +1205,7 @@ namespace RhinoAIBridge
                 if (color != null) l.Color = Color.FromArgb(color[0], color[1], color[2]);
                 idx = Doc.Layers.Add(l);
             }
+            if (idx >= 0) AdjustmentCollector.Record("layer", name, Doc.Layers[idx].FullPath, "Resolved actual layer name");
             return idx;
         }
 
@@ -1217,14 +1249,14 @@ namespace RhinoAIBridge
                 .ToList();
         }
 
-        static string SanitizeFileName(string raw)
+        static string SanitizeFileName(string raw, string param = "name")
         {
             if (string.IsNullOrEmpty(raw)) return null;
             string baseName = Path.GetFileName(raw.Trim());
             if (string.IsNullOrEmpty(baseName) || baseName == "." || baseName == "..") return null;
             foreach (var c in Path.GetInvalidFileNameChars()) baseName = baseName.Replace(c, '_');
             baseName = baseName.Replace("/", "_").Replace("\\", "_").Trim();
-            return string.IsNullOrEmpty(baseName) ? null : baseName;
+            return AdjustmentCollector.Record(param, raw, string.IsNullOrEmpty(baseName) ? null : baseName, "Sanitised file name");
         }
 
         static SceneSnapshot Snap => SceneSnapshotRegistry.Get(Doc);
@@ -1408,23 +1440,56 @@ namespace RhinoAIBridge
 
         JObject GetContext(JObject p)
         {
-            var snap = Snap;
-            // Selection state is intentionally NOT cached - it's noisy and not central to architect workflow.
-            // Pull selected directly; everything else from the snapshot.
-            var sel = Doc.Objects.GetSelectedObjects(false, false).Take(20).Select(OI);
-            var layers = Doc.Layers.Where(l => !l.IsDeleted).Select(l => new JObject
+            var result = Ok();
+            var warnings = new JArray();
+            ResultSuggestions.Section(result, warnings, "selection", () =>
             {
-                ["name"] = l.Name,
-                ["visible"] = l.IsVisible,
-                ["current"] = l.Index == Doc.Layers.CurrentLayerIndex
+                var selected = Doc.Objects.GetSelectedObjects(false, false).ToList();
+                return new JObject { ["count"] = selected.Count,
+                    ["ids"] = new JArray(selected.Take(50).Select(o => o.Id.ToString())),
+                    ["object_types"] = new JArray(selected.Select(o => o.ObjectType.ToString()).Distinct()),
+                    ["layers"] = new JArray(selected.Select(o => Doc.Layers[o.Attributes.LayerIndex].FullPath).Distinct()),
+                    ["objects"] = new JArray(selected.Take(50).Select(OI)) };
             });
-            return Ok(
-                ("document_name", Doc.Name ?? "Untitled"),
-                ("unit_system", Doc.ModelUnitSystem.ToString()),
-                ("active_layer", Doc.Layers[Doc.Layers.CurrentLayerIndex].Name),
-                ("total_objects", snap?.Count ?? 0),
-                ("selected_objects", new JArray(sel)),
-                ("layers", new JArray(layers)));
+            ResultSuggestions.Section(result, warnings, "view", () =>
+            {
+                var vp = Doc.Views.ActiveView?.ActiveViewport ?? throw new InvalidOperationException("No active viewport");
+                var camera = GetCameraTarget(new JObject());
+                return new JObject { ["name"] = vp.Name,
+                    ["projection"] = vp.IsParallelProjection ? "parallel" : "perspective",
+                    ["camera_location"] = camera["camera_location"], ["camera_target"] = camera["camera_target"],
+                    ["lens"] = vp.Camera35mmLensLength, ["display_mode"] = vp.DisplayMode?.EnglishName };
+            });
+            ResultSuggestions.Section(result, warnings, "units", () => new JObject {
+                ["model_unit_system"] = Doc.ModelUnitSystem.ToString(),
+                ["absolute_tolerance"] = Doc.ModelAbsoluteTolerance,
+                ["angle_tolerance"] = Doc.ModelAngleToleranceRadians });
+            ResultSuggestions.Section(result, warnings, "document", () => new JObject {
+                ["file_name"] = string.IsNullOrEmpty(Doc.Path) ? "unsaved" : Doc.Name,
+                ["path"] = string.IsNullOrEmpty(Doc.Path) ? "unsaved" : Doc.Path,
+                ["object_counts_by_type"] = Snap != null ? JObject.FromObject(Snap.CountsByType())
+                    : JObject.FromObject(AllObjs().GroupBy(o => o.ObjectType.ToString()).ToDictionary(g => g.Key, g => g.Count())),
+                ["layer_count"] = Doc.Layers.Count(l => !l.IsDeleted),
+                ["current_layer"] = Doc.Layers[Doc.Layers.CurrentLayerIndex].FullPath });
+            ResultSuggestions.Section(result, warnings, "checkpoint", () =>
+            {
+                LoadCheckpointRegistry();
+                var recent = _checkpoints.Where(kv => File.Exists(kv.Value))
+                    .OrderByDescending(kv => File.GetLastWriteTimeUtc(kv.Value)).FirstOrDefault();
+                return recent.Key == null ? JValue.CreateNull() : new JObject {
+                    ["name"] = recent.Key, ["time"] = File.GetLastWriteTimeUtc(recent.Value).ToString("o") };
+            });
+            // Retain fields used by older direct plugin clients, derived from the independent sections.
+            if (result["document"] is JObject document) {
+                result["document_name"] = document["file_name"]; result["active_layer"] = document["current_layer"];
+                result["total_objects"] = (document["object_counts_by_type"] as JObject)?.Properties().Sum(x => x.Value.ToObject<int>()) ?? 0;
+            }
+            if (result["units"] is JObject units) result["unit_system"] = units["model_unit_system"];
+            if (result["selection"] is JObject selection) result["selected_objects"] = selection["objects"];
+            ResultSuggestions.Section(result, warnings, "layers", () => new JArray(Doc.Layers.Where(l => !l.IsDeleted)
+                .Select(l => new JObject { ["name"] = l.Name, ["visible"] = l.IsVisible, ["current"] = l.Index == Doc.Layers.CurrentLayerIndex })));
+            if (warnings.Count > 0) result["warnings"] = warnings;
+            return result;
         }
 
         JObject GetSelection(JObject p)
@@ -1521,7 +1586,7 @@ namespace RhinoAIBridge
                 seed = seed.Where(m => m.Name.ToLowerInvariant().Contains(needle));
             }
 
-            int limit = p["limit"]?.ToObject<int>() ?? 50;
+            int limit = AdjustmentCollector.IntParam(p, "limit", 50);
             var res = new JArray();
             int total = 0;
             foreach (var m in seed)
@@ -1541,7 +1606,7 @@ namespace RhinoAIBridge
             if (!string.IsNullOrEmpty(ot)) objs = objs.Where(o => o.Geometry != null && o.Geometry.ObjectType.ToString().ToLower().Contains(ot));
             var pat = p["name_pattern"]?.ToString()?.Replace("*", "")?.ToLower();
             if (!string.IsNullOrEmpty(pat)) objs = objs.Where(o => (o.Attributes.Name ?? "").ToLower().Contains(pat));
-            var res = objs.Take(p["limit"]?.ToObject<int>() ?? 50).Select(OI).ToList();
+            var res = objs.Take(AdjustmentCollector.IntParam(p, "limit", 50)).Select(OI).ToList();
             return Ok(("objects", new JArray(res)), ("count", res.Count));
         }
 
@@ -1561,7 +1626,7 @@ namespace RhinoAIBridge
         JObject GetObjectDetails(JObject p)
         {
             var obj = Doc.Objects.FindId(new Guid((p["object_id"] ?? p["id"]).ToString()));
-            if (obj == null) return Err("Not found");
+            if (obj == null) return Err("Not found", "OBJECT_NOT_FOUND");
             var r = OI(obj); r["status"] = "ok";
             if (obj.Geometry is Brep b) { r["face_count"] = b.Faces.Count; r["edge_count"] = b.Edges.Count; r["is_solid"] = b.IsSolid; }
             else if (obj.Geometry is Curve c) { r["is_closed"] = c.IsClosed; r["length"] = Math.Round(c.GetLength(), 2); }
@@ -1672,7 +1737,7 @@ namespace RhinoAIBridge
             string scope = (p["scope"]?.ToString() ?? "objects").ToLowerInvariant();
             string detail = (p["mode"]?.ToString() ?? p["detail"]?.ToString() ?? "summary").ToLowerInvariant();
             var f = p["filter"] as JObject ?? new JObject();
-            int limit = p["limit"]?.ToObject<int>() ?? (detail == "full" ? 200 : 80);
+            int limit = AdjustmentCollector.IntParam(p, "limit", detail == "full" ? 200 : 80);
 
             // scope=summary -> full scene summary (the GetSceneSummary payload)
             if (scope == "summary" || scope == "scene")
@@ -1720,7 +1785,7 @@ namespace RhinoAIBridge
 
             // v4.8: columnar format - parallel arrays instead of repeated per-object
             // JSON keys. Typically 40-60% fewer tokens on large listings.
-            string fmt = (p["format"]?.ToString() ?? "rows").ToLowerInvariant();
+            string fmt = AdjustmentCollector.Supplied(p, "format", (p["format"]?.ToString() ?? "rows").ToLowerInvariant(), "Canonical format");
             if (fmt == "columnar" && detail != "ids")
             {
                 var colIds = new JArray(); var colNames = new JArray(); var colLayers = new JArray();
@@ -1772,7 +1837,7 @@ namespace RhinoAIBridge
             var pts = p["footprint"].Select(t => Pt(t)).ToList();
             if (pts.Count < 3) return Err("Footprint needs at least 3 points");
             if (pts.First().DistanceTo(pts.Last()) > 0.01) pts.Add(pts[0]);
-            int levels = p["levels"]?.ToObject<int>() ?? 1;
+            int levels = AdjustmentCollector.IntParam(p, "levels", 1);
             double levelHeight = MmDef(p, "level_height", 3000);
             // v4.10.1: accept level_heights[] (same shape derive_floors_from_mass uses)
             // so a variable floor stack defines the massing height. Previously this
@@ -1782,12 +1847,12 @@ namespace RhinoAIBridge
             double height;
             if (lvlHeights != null && lvlHeights.Count > 0)
             {
-                levels = lvlHeights.Count;
+                levels = AdjustmentCollector.Supplied(p, "levels", lvlHeights.Count, "Used level_heights array length");
                 height = p["height"]?.ToObject<double>() ?? lvlHeights.Sum();
             }
             else
             {
-                height = p["height"]?.ToObject<double>() ?? Math.Max(1, levels) * levelHeight;
+                height = p["height"]?.ToObject<double>() ?? AdjustmentCollector.Supplied(p, "levels", Math.Max(1, levels), "At least one level is required") * levelHeight;
             }
             string layer = p["layer"]?.ToString() ?? "Massing";
             string name = p["name"]?.ToString() ?? $"Massing_{levels}L";
@@ -1811,10 +1876,10 @@ namespace RhinoAIBridge
         JObject DeriveFloorsFromMass(JObject p)
         {
             var o = Doc.Objects.FindId(new Guid(p["mass_id"].ToString()));
-            if (o == null) return Err("Mass not found");
+            if (o == null) return Err("Mass not found", "OBJECT_NOT_FOUND");
             var b = GetBrep(o); if (b == null) return Err("Mass is not a Brep/solid");
             var heights = p["level_heights"]?.ToObject<List<double>>() ?? new List<double>();
-            int levels = p["levels"]?.ToObject<int>() ?? Math.Max(1, heights.Count);
+            int levels = AdjustmentCollector.IntParam(p, "levels", Math.Max(1, heights.Count));
             double defaultH = MmDef(p, "level_height", 3000);
             double slabT = MmDef(p, "slab_thickness", 250);
             double z = p["start_z"]?.ToObject<double>() ?? b.GetBoundingBox(true).Min.Z;
@@ -2202,7 +2267,7 @@ namespace RhinoAIBridge
         // --- UNIVERSAL CREATE --------------------------------------------------
         JObject CreateObject(JObject p)
         {
-            string type = (p["type"]?.ToString() ?? "BOX").ToUpper();
+            string type = AdjustmentCollector.Supplied(p, "type", (p["type"]?.ToString() ?? "BOX").ToUpper(), "Canonical type");
             var gp = p["params"] as JObject ?? new JObject();
 
             // Phase 6: this is the universal creation entry point. The MCP surface uses
@@ -2242,7 +2307,7 @@ namespace RhinoAIBridge
                 case "CIRCLE": gid = Doc.Objects.AddCircle(new Circle(Pt(gp["center"]), gp["radius"].ToObject<double>()), a); break;
                 case "ARC": gid = Doc.Objects.AddArc(new Arc(new Plane(Pt(gp["center"]), Vector3d.ZAxis), gp["radius"].ToObject<double>(), gp["angle"].ToObject<double>() * Math.PI / 180), a); break;
                 case "ELLIPSE": gid = Doc.Objects.AddCurve(NurbsCurve.CreateFromEllipse(new Ellipse(new Plane(Pt(gp["center"]), Vector3d.ZAxis), gp["radius_x"].ToObject<double>(), gp["radius_y"].ToObject<double>())), a); break;
-                case "CURVE": var cp = gp["points"].Select(t => Pt(t)).ToList(); var cv = Curve.CreateControlPointCurve(cp, gp["degree"]?.ToObject<int>() ?? 3); if (cv != null) gid = Doc.Objects.AddCurve(cv, a); break;
+                case "CURVE": var cp = gp["points"].Select(t => Pt(t)).ToList(); var cv = Curve.CreateControlPointCurve(cp, AdjustmentCollector.IntParam(gp, "degree", 3)); if (cv != null) gid = Doc.Objects.AddCurve(cv, a); break;
                 case "BOX":
                     {
                         double bw = gp["width"]?.ToObject<double>() ?? gp["size_x"]?.ToObject<double>() ?? 1000;
@@ -2315,7 +2380,7 @@ namespace RhinoAIBridge
                 var nm = p["name"].ToString();
                 obj = AllObjs().FirstOrDefault(o => o.Attributes.Name == nm);
             }
-            if (obj == null) return Err("Object not found");
+            if (obj == null) return Err("Object not found", "OBJECT_NOT_FOUND");
             var attrs = obj.Attributes.Duplicate();
             bool attrChanged = false;
             if (p["new_name"] != null) { attrs.Name = p["new_name"].ToString(); attrChanged = true; }
@@ -2408,7 +2473,9 @@ namespace RhinoAIBridge
             if (ids.Count < 2) return Err("Need 2+ curves");
             var curves = new List<Curve>();
             foreach (var id in ids) { var o = Doc.Objects.FindId(new Guid(id)); if (o?.Geometry is Curve c) curves.Add(c); else return Err($"{id} not a curve"); }
-            var lt = (p["loft_type"]?.ToObject<int>() ?? 0) switch { 1 => LoftType.Loose, 2 => LoftType.Tight, 3 => LoftType.Straight, _ => LoftType.Normal };
+            int loftType = AdjustmentCollector.IntParam(p, "loft_type", 0);
+            if (loftType < 0 || loftType > 3) loftType = AdjustmentCollector.Supplied(p, "loft_type", 0, "Unknown loft type replaced by Normal");
+            var lt = loftType switch { 1 => LoftType.Loose, 2 => LoftType.Tight, 3 => LoftType.Straight, _ => LoftType.Normal };
             var breps = Brep.CreateFromLoft(curves, Point3d.Unset, Point3d.Unset, lt, p["closed"]?.ToObject<bool>() ?? false);
             if (breps == null || breps.Length == 0) return Err("Loft failed");
             var a = MkAttr(p); var ni = new JArray();
@@ -2439,7 +2506,8 @@ namespace RhinoAIBridge
         JObject Pipe(JObject p)
         {
             var o = Doc.Objects.FindId(new Guid(p["curve_id"].ToString()));
-            if (o?.Geometry is not Curve crv) return Err("Curve not found");
+            if (o == null) return Err("Curve not found", "OBJECT_NOT_FOUND");
+            if (o.Geometry is not Curve crv) return Err("Object is not a curve", "NOT_A_CURVE");
             var breps = Brep.CreatePipe(crv, p["radius"].ToObject<double>(), false,
                 p["cap"]?.ToObject<bool>() ?? true ? PipeCapMode.Flat : PipeCapMode.None,
                 false, Tol, Doc.ModelAngleToleranceRadians);
@@ -2453,7 +2521,8 @@ namespace RhinoAIBridge
         JObject ExtrudeCurve(JObject p)
         {
             var o = Doc.Objects.FindId(new Guid(p["curve_id"].ToString()));
-            if (o?.Geometry is not Curve crv) return Err("Curve not found");
+            if (o == null) return Err("Curve not found", "OBJECT_NOT_FOUND");
+            if (o.Geometry is not Curve crv) return Err("Object is not a curve", "NOT_A_CURVE");
             var srf = Surface.CreateExtrusion(crv, Vec(p["direction"]));
             if (srf == null) return Err("Extrude failed");
             var b = srf.ToBrep();
@@ -2515,8 +2584,8 @@ namespace RhinoAIBridge
             double u1 = RhinoMath.ToRadians(p["u_end_deg"]?.ToObject<double>() ?? 45.0);
             double v0 = RhinoMath.ToRadians(p["v_start_deg"]?.ToObject<double>() ?? -20.0);
             double v1 = RhinoMath.ToRadians(p["v_end_deg"]?.ToObject<double>() ?? 45.0);
-            int uCount = Math.Clamp(p["u_count"]?.ToObject<int>() ?? 12, 4, 64);
-            int vCount = Math.Clamp(p["v_count"]?.ToObject<int>() ?? 8, 4, 64);
+            int uCount = AdjustmentCollector.ClampParam(p, "u_count", 12, 4, 64);
+            int vCount = AdjustmentCollector.ClampParam(p, "v_count", 8, 4, 64);
 
             var pts = new List<Point3d>(uCount * vCount);
             for (int v = 0; v < vCount; v++)
@@ -2608,7 +2677,8 @@ namespace RhinoAIBridge
             var oid = p["object_id"]?.ToString();
             if (oid == "selected") oid = ResIds(new JArray("selected")).FirstOrDefault();
             var o = Doc.Objects.FindId(new Guid(oid));
-            if (o?.Geometry is not Curve crv) return Err("Curve not found");
+            if (o == null) return Err("Curve not found", "OBJECT_NOT_FOUND");
+            if (o.Geometry is not Curve crv) return Err("Object is not a curve", "NOT_A_CURVE");
             double d = p["distance"].ToObject<double>(); var ni = new JArray();
             var plane = CurveOffsetPlane(crv);
             var o1 = crv.Offset(plane, d, Tol, CurveOffsetCornerStyle.Sharp);
@@ -2714,7 +2784,7 @@ namespace RhinoAIBridge
         JObject ArrayObjects(JObject p)
         {
             var ids = ResIds(p["object_ids"]);
-            int cx = p["count_x"]?.ToObject<int>() ?? 1, cy = p["count_y"]?.ToObject<int>() ?? 1;
+            int cx = AdjustmentCollector.IntParam(p, "count_x", 1), cy = AdjustmentCollector.IntParam(p, "count_y", 1);
             double sx = p["spacing_x"]?.ToObject<double>() ?? 0, sy = p["spacing_y"]?.ToObject<double>() ?? 0;
             var ni = new JArray();
             foreach (var sid in ids)
@@ -2747,10 +2817,10 @@ namespace RhinoAIBridge
         }
         JObject BooleanOp(JObject p)
         {
-            string op = p["operation"].ToString().ToLower();
+            string op = AdjustmentCollector.Supplied(p, "operation", p["operation"].ToString().ToLower(), "Canonical operation");
             var oA = Doc.Objects.FindId(new Guid(p["object_id_a"].ToString()));
             var oB = Doc.Objects.FindId(new Guid(p["object_id_b"].ToString()));
-            if (oA == null || oB == null) return Err("Objects not found");
+            if (oA == null || oB == null) return Err("Objects not found", "OBJECT_NOT_FOUND");
             var bA = GetBrep(oA); var bB = GetBrep(oB);
             if (bA == null || bB == null) return Err("Not solids");
             Brep[] res = op switch
@@ -2850,6 +2920,7 @@ namespace RhinoAIBridge
         JObject CreateLayer(JObject p)
         {
             int i = EnsureLayer(p["name"].ToString(), p["color"]?.ToObject<int[]>());
+            if (i >= 0) AdjustmentCollector.Supplied(p, "name", Doc.Layers[i].FullPath, "Resolved actual layer name");
             return Ok(("name", p["name"].ToString()), ("index", i));
         }
         JObject SetActiveLayer(JObject p)
@@ -2860,7 +2931,7 @@ namespace RhinoAIBridge
         JObject DeleteLayer(JObject p)
         {
             int i = Doc.Layers.FindByFullPath(p["name"].ToString(), -1);
-            if (i < 0) return Err("Not found");
+            if (i < 0) return Err("Layer not found", "LAYER_NOT_FOUND");
             if (p["delete_objects"]?.ToObject<bool>() == true)
                 foreach (var o in AllObjs().Where(o => o.Attributes.LayerIndex == i)) Doc.Objects.Delete(o, true);
             Doc.Layers.Delete(i, true);
@@ -2902,7 +2973,7 @@ namespace RhinoAIBridge
         JObject MeasureObject(JObject p)
         {
             var o = Doc.Objects.FindId(new Guid(p["object_id"].ToString()));
-            if (o == null) return Err("Not found");
+            if (o == null) return Err("Not found", "OBJECT_NOT_FOUND");
             var r = Ok(("type", o.Geometry.ObjectType.ToString()), ("bounding_box", BB(o.Geometry.GetBoundingBox(true))));
             if (o.Geometry is Brep b)
             {
@@ -2924,7 +2995,7 @@ namespace RhinoAIBridge
         {
             var oA = Doc.Objects.FindId(new Guid(p["object_id_a"].ToString()));
             var oB = Doc.Objects.FindId(new Guid(p["object_id_b"].ToString()));
-            if (oA == null || oB == null) return Err("Not found");
+            if (oA == null || oB == null) return Err("Not found", "OBJECT_NOT_FOUND");
             var a = oA.Geometry.GetBoundingBox(true); var b = oB.Geometry.GetBoundingBox(true);
             return Ok(("bounding_boxes_intersect",
                 a.Max.X >= b.Min.X && b.Max.X >= a.Min.X &&
@@ -2936,8 +3007,8 @@ namespace RhinoAIBridge
         JObject DetectClashes(JObject p)
         {
             double tol = p["tolerance"]?.ToObject<double>() ?? Tol;
-            if (tol <= 0) tol = Tol;
-            int maxChecks = Math.Clamp(p["max_checks"]?.ToObject<int>() ?? 1500, 1, 20000);
+            if (tol <= 0) tol = AdjustmentCollector.Supplied(p, "tolerance", Tol, "Replaced non-positive tolerance with document tolerance");
+            int maxChecks = AdjustmentCollector.ClampParam(p, "max_checks", 1500, 1, 20000);
             bool includeTouch = p["include_touching"]?.ToObject<bool>() ?? true;
             bool solidOverlap = p["solid_overlap"]?.ToObject<bool>() ?? true;
 
@@ -3028,7 +3099,7 @@ namespace RhinoAIBridge
         JObject SelectBySemanticCmd(JObject p)
         {
             string type = p["type"]?.ToString();
-            int? level = (p["level"] != null && p["level"].Type == JTokenType.Integer) ? (int?)p["level"].ToObject<int>() : null;
+            int? level = (p["level"] != null && p["level"].Type == JTokenType.Integer) ? (int?)AdjustmentCollector.IntParam(p, "level", 0) : null;
             string orient = p["orientation"]?.ToString();
             bool select = p["select"]?.ToObject<bool>() ?? true;
             bool clear = p["clear_selection"]?.ToObject<bool>() ?? true;
@@ -3065,10 +3136,10 @@ namespace RhinoAIBridge
         JObject ValidateObjectsFiltered(JObject p)
         {
             bool expectShells = p["expect_shells"]?.ToObject<bool>() ?? false;
-            int maxChecks = Math.Max(1, p["max_checks"]?.ToObject<int>() ?? 500);
+            int maxChecks = AdjustmentCollector.ClampParam(p, "max_checks", 500, 1, int.MaxValue);
             string layerFilter = p["layer"]?.ToString();
             string namePattern = p["name_pattern"]?.ToString();
-            int sinceVersion = p["since_version"]?.ToObject<int>() ?? -1;
+            int sinceVersion = AdjustmentCollector.IntParam(p, "since_version", -1);
 
             var targets = new List<RhinoObject>();
             string scope;
@@ -3320,9 +3391,9 @@ namespace RhinoAIBridge
                         {
                             var objs = ResolveSelector(a["selector"]);
                             int n = objs.Count;
-                            var expect = a["expect"]?.ToObject<int>();
-                            var min = a["min"]?.ToObject<int>();
-                            var max = a["max"]?.ToObject<int>();
+                            var expect = AdjustmentCollector.NullableIntParam(a, "expect");
+                            var min = AdjustmentCollector.NullableIntParam(a, "min");
+                            var max = AdjustmentCollector.NullableIntParam(a, "max");
                             ok = expect.HasValue ? n == expect.Value
                                  : (!min.HasValue || n >= min.Value) && (!max.HasValue || n <= max.Value);
                             detail = $"count={n}" + (expect.HasValue ? $" expected={expect.Value}" : $" allowed=[{min},{max}]");
@@ -3330,11 +3401,11 @@ namespace RhinoAIBridge
                         }
                         case "count_delta":
                         {
-                            int since = a["since_version"]?.ToObject<int>() ?? -1;
+                            int since = AdjustmentCollector.IntParam(a, "since_version", -1);
                             if (since < 0) { detail = "since_version required (get it from get_tracker_version)"; break; }
                             var (added, deleted, _, toVer, truncated) = ChangeTracker.GetDiff(since);
                             int delta = added.Count - deleted.Count;
-                            var expect = a["expect"]?.ToObject<int>();
+                            var expect = AdjustmentCollector.NullableIntParam(a, "expect");
                             ok = !expect.HasValue || delta == expect.Value;
                             detail = $"added={added.Count} deleted={deleted.Count} delta={delta}"
                                      + (expect.HasValue ? $" expected={expect.Value}" : "")
@@ -3506,7 +3577,7 @@ namespace RhinoAIBridge
         /// <summary>Fast interior inspection: clip at a station, look perpendicular, capture, restore.</summary>
         JObject SectionPreview(JObject p)
         {
-            string axis = (p["axis"]?.ToString() ?? "x").Trim().ToLowerInvariant();
+            string axis = AdjustmentCollector.Supplied(p, "axis", (p["axis"]?.ToString() ?? "x").Trim().ToLowerInvariant(), "Canonical axis");
             if (axis != "x" && axis != "y" && axis != "z")
                 return Err("axis must be 'x', 'y' or 'z'", "INVALID_INPUT");
 
@@ -3550,6 +3621,7 @@ namespace RhinoAIBridge
                 {
                     var dm = Rhino.Display.DisplayModeDescription.FindByName(modeName);
                     if (dm != null) vp.DisplayMode = dm;
+                    AdjustmentCollector.Supplied(p, "display_mode", vp.DisplayMode?.EnglishName, "Resolved display mode or kept active mode when unknown");
                 }
                 // Frame the scene WITHOUT losing the direction we just set
                 // (ZoomExtents re-derives the camera and undoes it).
@@ -3560,11 +3632,11 @@ namespace RhinoAIBridge
 
                 var cap = new JObject
                 {
-                    ["width"] = p["width"]?.ToObject<int>() ?? 900,
-                    ["height"] = p["height"]?.ToObject<int>() ?? 700,
+                    ["width"] = AdjustmentCollector.IntParam(p, "width", 900),
+                    ["height"] = AdjustmentCollector.IntParam(p, "height", 700),
                     ["restore_state"] = false,
                     ["format"] = p["format"]?.ToString() ?? "auto",
-                    ["quality"] = p["quality"]?.ToObject<int>() ?? 80,
+                    ["quality"] = AdjustmentCollector.IntParam(p, "quality", 80),
                 };
                 var img = CaptureViewport(cap);
                 if (img != null && img["status"]?.ToString() == "ok")
@@ -3680,16 +3752,19 @@ namespace RhinoAIBridge
         // --- VIEWPORT --------------------------------------------------
         JObject SetView(JObject p)
         {
-            var n = p["view_name"].ToString().ToLower();
+            var n = AdjustmentCollector.Supplied(p, "view_name", p["view_name"].ToString().ToLower(), "Canonical view_name");
             var proj = n switch
             {
                 "top" => Rhino.Display.DefinedViewportProjection.Top,
+                "bottom" => Rhino.Display.DefinedViewportProjection.Bottom,
                 "front" => Rhino.Display.DefinedViewportProjection.Front,
                 "right" => Rhino.Display.DefinedViewportProjection.Right,
                 "left" => Rhino.Display.DefinedViewportProjection.Left,
                 "back" => Rhino.Display.DefinedViewportProjection.Back,
                 _ => Rhino.Display.DefinedViewportProjection.Perspective
             };
+            if (!new[] { "top", "bottom", "front", "right", "left", "back", "perspective" }.Contains(n))
+                n = AdjustmentCollector.Supplied(p, "view_name", "perspective", "Unknown view replaced by perspective");
             Doc.Views.ActiveView.ActiveViewport.SetProjection(proj, n, true);
             Doc.Views.ActiveView.ActiveViewport.ZoomExtents();
             RedrawScope.Mark();
@@ -3729,7 +3804,7 @@ namespace RhinoAIBridge
         JArray CaptureAnnotations(JObject p)
         {
             string scope = (p["annotation_scope"]?.ToString() ?? "selected").ToLowerInvariant();
-            int max = Math.Max(0, Math.Min(200, p["max_annotations"]?.ToObject<int>() ?? 20));
+            int max = AdjustmentCollector.ClampParam(p, "max_annotations", 20, 0, 200);
             if (max == 0) return new JArray();
 
             IEnumerable<RhinoObject> objs = scope == "visible"
@@ -3823,7 +3898,7 @@ namespace RhinoAIBridge
             {
                 selector = fo["selector"] ?? fo["layers"] ?? fo["ids"] ?? fo["objects"];
                 var mg = fo["margin"]?.ToObject<double?>();
-                if (mg.HasValue) margin = Math.Max(0.0, Math.Min(0.5, mg.Value));
+                if (mg.HasValue) margin = AdjustmentCollector.Supplied(fo, "margin", Math.Clamp(mg.Value, 0.0, 0.5), "Clamped fit margin to 0..0.5");
             }
             if (selector == null) return false;
 
@@ -3912,11 +3987,11 @@ namespace RhinoAIBridge
 
         JObject CaptureViewport(JObject p)
         {
-            int w = p["width"]?.ToObject<int>() ?? 800;
-            int h = p["height"]?.ToObject<int>() ?? 600;
-            int max = p["max_bytes"]?.ToObject<int>() ?? 800_000;
-            string format = (p["format"]?.ToString() ?? "auto").ToLower();
-            int quality = p["quality"]?.ToObject<int>() ?? 80;
+            int w = AdjustmentCollector.IntParam(p, "width", 800);
+            int h = AdjustmentCollector.IntParam(p, "height", 600);
+            int max = AdjustmentCollector.IntParam(p, "max_bytes", 800_000);
+            string format = AdjustmentCollector.Supplied(p, "format", (p["format"]?.ToString() ?? "auto").ToLower(), "Canonical format");
+            int quality = AdjustmentCollector.ClampParam(p, "quality", 80, 1, 100);
             bool restore = p["restore_state"]?.ToObject<bool>() ?? true;
             string viewOverride = p["view"]?.ToString();
             string modeOverride = p["display_mode"]?.ToString();
@@ -3961,6 +4036,7 @@ namespace RhinoAIBridge
                 var lens = p["lens_length"]?.ToObject<double?>();
                 if (lens.HasValue && lens.Value > 1 && !vp.IsParallelProjection)
                     vp.Camera35mmLensLength = lens.Value;
+                if (lens.HasValue) AdjustmentCollector.Supplied(p, "lens_length", vp.Camera35mmLensLength, "Used active lens; override is ignored in parallel projection or when <= 1");
 
                 // fit: frame a selection to the requested OUTPUT aspect.
                 JObject fitNote = null;
@@ -4045,6 +4121,8 @@ namespace RhinoAIBridge
                     ("width", outW),
                     ("height", outH),
                     ("bytes", bytes.Length));
+                AdjustmentCollector.Supplied(p, "width", outW, "Downscaled to fit max_bytes");
+                AdjustmentCollector.Supplied(p, "height", outH, "Downscaled to fit max_bytes");
                 if (outW != w) r["note"] = $"Scaled to {outW}x{outH}";
                 // Viewport metadata -- camera context for every capture
                 try {
@@ -4117,6 +4195,7 @@ namespace RhinoAIBridge
                 {
                     var dm = Rhino.Display.DisplayModeDescription.FindByName(p["display_mode"].ToString());
                     if (dm != null) vp.DisplayMode = dm;
+                    AdjustmentCollector.Supplied(p, "display_mode", vp.DisplayMode?.EnglishName, "Resolved display mode or kept active mode when unknown");
                 }
 
                 if ((p["location"] != null || p["camera_location"] != null) &&
@@ -4177,9 +4256,11 @@ namespace RhinoAIBridge
             if (vp == null) return Err("No active viewport");
 
             // Projection override
-            string proj = p["projection"]?.ToString()?.ToLower();
+            string proj = AdjustmentCollector.Supplied(p, "projection", p["projection"]?.ToString()?.ToLower(), "Canonical projection");
             if (proj == "parallel") vp.ChangeToParallelProjection(true);
             else if (proj == "perspective") vp.ChangeToPerspectiveProjection(true, 50);
+
+            AdjustmentCollector.Supplied(p, "projection", vp.IsParallelProjection ? "parallel" : "perspective", "Used active projection when override was unknown");
 
             // Lens length
             if (p["lens_length"] != null)
@@ -4288,6 +4369,7 @@ namespace RhinoAIBridge
                     var proj = viewName.ToLowerInvariant() switch
                     {
                         "top" => Rhino.Display.DefinedViewportProjection.Top,
+                "bottom" => Rhino.Display.DefinedViewportProjection.Bottom,
                         "front" => Rhino.Display.DefinedViewportProjection.Front,
                         "right" => Rhino.Display.DefinedViewportProjection.Right,
                         "left" => Rhino.Display.DefinedViewportProjection.Left,
@@ -4332,7 +4414,7 @@ namespace RhinoAIBridge
                     .FirstOrDefault();
                 if (found != null) li = found.Index;
             }
-            if (li < 0) return Err($"Layer not found: {layerName}");
+            if (li < 0) return Err($"Layer not found: {layerName}", "LAYER_NOT_FOUND");
 
             var layer = Doc.Layers[li];
 
@@ -4364,16 +4446,16 @@ namespace RhinoAIBridge
             // PBR-style properties mapped to Rhino material
             if (p["roughness"] != null)
             {
-                double r = Math.Clamp(p["roughness"].ToObject<double>(), 0.0, 1.0);
+                double r = AdjustmentCollector.ClampParam(p, "roughness", 0.5, 0.0, 1.0);
                 mat.ReflectionGlossiness = 1.0 - r;   // Rhino: glossiness = 1 - roughness
             }
             if (p["metallic"] != null)
             {
-                mat.Reflectivity = Math.Clamp(p["metallic"].ToObject<double>(), 0.0, 1.0);
+                mat.Reflectivity = AdjustmentCollector.ClampParam(p, "metallic", 0.0, 0.0, 1.0);
             }
             if (p["opacity"] != null)
             {
-                double op = Math.Clamp(p["opacity"].ToObject<double>(), 0.0, 1.0);
+                double op = AdjustmentCollector.ClampParam(p, "opacity", 1.0, 0.0, 1.0);
                 mat.Transparency = 1.0 - op;
             }
             if (p["emission"] != null)
@@ -4409,6 +4491,15 @@ namespace RhinoAIBridge
             if (string.IsNullOrEmpty(cmd)) return Err("command required");
             if (Doc == null) return Err("No active document", "RHINO_NOT_RUNNING");
             bool echo = p["echo"]?.ToObject<bool>() ?? false;
+            string first = cmd.TrimStart('!', '_', '-', ' ', '\t', '\r', '\n').Split((char[])null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.TrimStart('_', '-');
+            if (!string.IsNullOrEmpty(first) && !Rhino.Commands.Command.IsCommand(first)
+                && Rhino.Commands.Command.LookupCommandId(first, true) == Guid.Empty)
+            {
+                var unknown = Err($"Unknown Rhino command: {first}", "UNKNOWN_COMMAND");
+                unknown["alternatives"] = ResultSuggestions.Closest(first, Rhino.Commands.Command.GetCommandNames(true, false));
+                unknown["retry_hint"] = "Use a suggested Rhino command or call get_rhino_commands.";
+                return unknown;
+            }
 
             bool ok = false;
             var newIds = CaptureAddedIds(() => ok = RhinoApp.RunScript(cmd, echo));
@@ -4457,7 +4548,7 @@ namespace RhinoAIBridge
         JObject GetCrossSection(JObject p)
         {
             var o = Doc.Objects.FindId(new Guid(p["object_id"].ToString()));
-            if (o == null) return Err("Not found");
+            if (o == null) return Err("Not found", "OBJECT_NOT_FOUND");
             var b = GetBrep(o); if (b == null) return Err("Not a Brep");
             double z = p["z_height"].ToObject<double>();
             if (!Intersection.BrepPlane(b, new Plane(new Point3d(0, 0, z), Vector3d.ZAxis), Tol, out var curves, out _) || curves.Length == 0)
@@ -4479,7 +4570,7 @@ namespace RhinoAIBridge
             if (b == null) return Err("Not a Brep", "NOT_A_BREP");
 
             double z = p["z_height"]?.ToObject<double>() ?? 0.0;
-            int samples = Math.Clamp(p["samples"]?.ToObject<int>() ?? 80, 8, 300);
+            int samples = AdjustmentCollector.ClampParam(p, "samples", 80, 8, 300);
             if (!Intersection.BrepPlane(b, new Plane(new Point3d(0, 0, z), Vector3d.ZAxis), Tol, out var curves, out _) || curves.Length == 0)
             {
                 var bb = b.GetBoundingBox(true);
@@ -4534,7 +4625,7 @@ namespace RhinoAIBridge
 
         JObject CreateFloorStack(JObject p)
         {
-            int levels = p["levels"]?.ToObject<int>() ?? 10;
+            int levels = AdjustmentCollector.IntParam(p, "levels", 10);
             double fh = MmDef(p, "floor_height", 3000);
             double st = MmDef(p, "slab_thickness", 300);
             double sz = p["start_z"]?.ToObject<double>() ?? 0;
@@ -4544,7 +4635,7 @@ namespace RhinoAIBridge
             if (p["footprint_id"] != null)
             {
                 var o = Doc.Objects.FindId(new Guid(p["footprint_id"].ToString()));
-                if (o == null) return Err("Not found");
+                if (o == null) return Err("Not found", "OBJECT_NOT_FOUND");
                 if (o.Geometry is Brep br)
                 {
                     var bb = br.GetBoundingBox(true);
@@ -4612,8 +4703,8 @@ namespace RhinoAIBridge
         }
         JObject UngroupObjects(JObject p)
         {
-            int i = p["name"] != null ? Doc.Groups.Find(p["name"].ToString()) : p["group_index"]?.ToObject<int>() ?? -1;
-            if (i < 0) return Err("Not found");
+            int i = p["name"] != null ? Doc.Groups.Find(p["name"].ToString()) : AdjustmentCollector.IntParam(p, "group_index", -1);
+            if (i < 0) return Err("Group not found", "GROUP_NOT_FOUND");
             Doc.Groups.Delete(i);
             return Ok(("deleted_group", i));
         }
@@ -4630,7 +4721,7 @@ namespace RhinoAIBridge
         JObject HollowSolid(JObject p)
         {
             var o = Doc.Objects.FindId(new Guid(p["object_id"].ToString()));
-            if (o == null) return Err("Not found");
+            if (o == null) return Err("Not found", "OBJECT_NOT_FOUND");
             var b = GetBrep(o);
             if (b == null || !b.IsSolid) return Err("Must be solid");
             var off = Brep.CreateOffsetBrep(b, -(p["thickness"]?.ToObject<double>() ?? 200), true, true, Tol, out _, out _);
@@ -5034,7 +5125,7 @@ namespace RhinoAIBridge
 
         JObject DoUndo(JObject p)
         {
-            int c = p["count"]?.ToObject<int>() ?? 1;
+            int c = AdjustmentCollector.IntParam(p, "count", 1);
             int done = 0;
             for (int i = 0; i < c; i++) { if (!Doc.Undo()) break; done++; }
             RedrawScope.Mark();
@@ -5042,7 +5133,7 @@ namespace RhinoAIBridge
         }
         JObject DoRedo(JObject p)
         {
-            int c = p["count"]?.ToObject<int>() ?? 1;
+            int c = AdjustmentCollector.IntParam(p, "count", 1);
             int done = 0;
             for (int i = 0; i < c; i++) { if (!Doc.Redo()) break; done++; }
             RedrawScope.Mark();
@@ -5149,9 +5240,9 @@ namespace RhinoAIBridge
             string name      = p["name"]?.ToString() ?? $"PBR_{layer}";
             double uvRepeat  = p["uv_repeat"]?.ToObject<double>() ?? 1.0;
 
-            roughness = Math.Max(0, Math.Min(1, roughness));
-            metallic  = Math.Max(0, Math.Min(1, metallic));
-            opacity   = Math.Max(0, Math.Min(1, opacity));
+            roughness = AdjustmentCollector.ClampParam(p, "roughness", 0.5, 0.0, 1.0);
+            metallic  = AdjustmentCollector.ClampParam(p, "metallic", 0.0, 0.0, 1.0);
+            opacity   = AdjustmentCollector.ClampParam(p, "opacity", 1.0, 0.0, 1.0);
 
             // Create and configure material
             var mat = new Rhino.DocObjects.Material { Name = name, DiffuseColor = baseColor };
@@ -5217,7 +5308,7 @@ namespace RhinoAIBridge
             double angleDeg = p["angle_degrees"]?.ToObject<double>() ?? 360.0;
             bool cap        = p["cap"]?.ToObject<bool>() ?? true;
             string layer    = p["layer"]?.ToString();
-            int degree      = p["curve_degree"]?.ToObject<int>() ?? 3;
+            int degree      = AdjustmentCollector.IntParam(p, "curve_degree", 3);
 
             // Build profile curve
             var pts = ptsRaw.Select(a => new Point3d(a[0], a[1], a.Length > 2 ? a[2] : 0)).ToList();
@@ -5225,7 +5316,7 @@ namespace RhinoAIBridge
             if (degree == 1)
                 curve = new Polyline(pts).ToNurbsCurve();
             else
-                curve = NurbsCurve.Create(false, Math.Min(degree, pts.Count - 1), pts);
+                curve = NurbsCurve.Create(false, AdjustmentCollector.Supplied(p, "curve_degree", Math.Min(degree, pts.Count - 1), "Reduced degree to profile point count minus one"), pts);
             if (curve == null) return Err("Could not create profile curve from points");
 
             var axis = new Line(axisStart, axisEnd);
@@ -5273,6 +5364,7 @@ namespace RhinoAIBridge
                 for (int i = 0; i < parts.Length; i++)
                 {
                     string partName = parts[i].Trim();
+                    AdjustmentCollector.Record("path", path, string.Join("::", parts.Select(x => x.Trim())), "Removed empty components and surrounding whitespace");
                     // Check if this layer already exists under the current parent
                     int existingIdx = -1;
                     foreach (var l in Doc.Layers)
@@ -5311,6 +5403,8 @@ namespace RhinoAIBridge
                     if (parentIdx >= 0 && i == parts.Length - 1) created.Add(path);
                 }
 
+                if (parentIdx >= 0) AdjustmentCollector.Record("path", path, Doc.Layers[parentIdx].FullPath, "Resolved actual layer path");
+
                 // Apply material to leaf layer if specified
                 if (parentIdx >= 0 && entry["material"] != null)
                 {
@@ -5333,9 +5427,9 @@ namespace RhinoAIBridge
         // so it returns in <1s regardless of scene complexity.
         JObject Thumbnail(JObject p)
         {
-            int w = p["width"]?.ToObject<int>() ?? 240;
-            int h = p["height"]?.ToObject<int>() ?? 180;
-            int quality = p["quality"]?.ToObject<int>() ?? 60;
+            int w = AdjustmentCollector.IntParam(p, "width", 240);
+            int h = AdjustmentCollector.IntParam(p, "height", 180);
+            int quality = AdjustmentCollector.ClampParam(p, "quality", 60, 1, 100);
             // Default matches the MCP tool contract: Shaded (wireframe=false).
             bool forceWireframe = p["wireframe"]?.ToObject<bool>() ?? false;
 
@@ -5402,7 +5496,7 @@ namespace RhinoAIBridge
         // Programmatic export without dialogs. Supports STL, OBJ, 3DM, STEP.
         JObject ExportObjects(JObject p)
         {
-            string format = (p["format"]?.ToString() ?? "stl").ToLower();
+            string format = AdjustmentCollector.Supplied(p, "format", (p["format"]?.ToString() ?? "stl").ToLower(), "Canonical format");
             string path = p["path"]?.ToString();
             var ids = p["object_ids"]?.ToObject<string[]>();
             bool allObjects = ids == null || ids.Length == 0;
@@ -5418,7 +5512,7 @@ namespace RhinoAIBridge
                 string directory = Path.GetDirectoryName(path);
                 if (string.IsNullOrEmpty(directory))
                 {
-                    string safeName = SanitizeFileName(path);
+                    string safeName = SanitizeFileName(path, "path");
                     if (safeName == null) return Err("Invalid export file name.", "INVALID_NAME");
                     path = Path.Combine(Path.GetTempPath(), safeName);
                 }
@@ -5433,6 +5527,8 @@ namespace RhinoAIBridge
                         return Err("Export path must include a file name.", "INVALID_PATH");
                 }
             }
+
+            AdjustmentCollector.Supplied(p, "path", path, "Resolved export path to an absolute path");
 
             // -_Export operates on the current selection. For "all objects" the old code
             // selected NOTHING, so the scripted command stalled at the object prompt and
@@ -5619,7 +5715,7 @@ namespace RhinoAIBridge
 
             LoadCheckpointRegistry();
             if (!_checkpoints.TryGetValue(name, out var filePath) || !File.Exists(filePath))
-                return Err($"Checkpoint '{name}' not found");
+                return Err($"Checkpoint '{name}' not found", "CHECKPOINT_NOT_FOUND");
 
             int beforeCount = Doc.Objects.Count(o => !o.IsDeleted);
 
@@ -5716,7 +5812,7 @@ namespace RhinoAIBridge
             string name = SanitizeFileName(rawName) ?? rawName;
             LoadCheckpointRegistry();
             if (!_checkpoints.TryGetValue(name, out var filePath))
-                return Err($"Checkpoint '{name}' not found", "OBJECT_NOT_FOUND");
+                return Err($"Checkpoint '{name}' not found", "CHECKPOINT_NOT_FOUND");
             _checkpoints.Remove(name);
             bool fileDeleted = false;
             try { if (File.Exists(filePath)) { File.Delete(filePath); fileDeleted = true; } } catch { }
@@ -5726,7 +5822,7 @@ namespace RhinoAIBridge
 
         JObject GetRecoveryLog(JObject p)
         {
-            int limit = Math.Min(Math.Max(1, p["limit"]?.ToObject<int>() ?? 50), 500);
+            int limit = AdjustmentCollector.ClampParam(p, "limit", 50, 1, 500);
             return Ok(("entries", WriteAheadLog.GetRecent(limit)),
                       ("note", "Write-ahead log of mutating commands (begin/end pairs). After a Rhino crash, compare the tail against query_scene to recover working context."));
         }
@@ -5735,7 +5831,7 @@ namespace RhinoAIBridge
         // --- LOGGING --------------------------------------------------
         JObject GetLog(JObject p)
         {
-            int c = p["count"]?.ToObject<int>() ?? 50;
+            int c = AdjustmentCollector.IntParam(p, "count", 50);
             bool eo = p["errors_only"]?.ToObject<bool>() ?? false;
             var entries = AIBridgeLogger.GetRecentEntries(c, eo ? LogLevel.ERROR : null);
             var arr = new JArray();
@@ -5875,7 +5971,7 @@ namespace RhinoAIBridge
 
         JObject GetSceneDiff(JObject p)
         {
-            int fromVersion = p["from_version"]?.ToObject<int>() ?? 0;
+            int fromVersion = AdjustmentCollector.IntParam(p, "from_version", 0);
             var (added, deleted, modified, toVersion, truncated) = ChangeTracker.GetDiff(fromVersion);
             var r = new JObject { ["status"] = "ok",
                 ["from_version"] = fromVersion, ["to_version"] = toVersion,
@@ -5892,8 +5988,8 @@ namespace RhinoAIBridge
 
         JObject GetChangeLogCmd(JObject p)
         {
-            int limit = Math.Min(p["limit"]?.ToObject<int>() ?? 50, 200);
-            int since = p["since_version"]?.ToObject<int>() ?? 0;
+            int limit = AdjustmentCollector.ClampParam(p, "limit", 50, int.MinValue, 200);
+            int since = AdjustmentCollector.IntParam(p, "since_version", 0);
             return new JObject { ["status"] = "ok",
                 ["current_version"] = ChangeTracker.CurrentVersion,
                 ["events"] = ChangeTracker.GetLog(limit, since) };
@@ -5913,7 +6009,7 @@ namespace RhinoAIBridge
 
         JObject GetLevelSummaryCmd(JObject p)
         {
-            int? level = p["level"] != null ? (int?)p["level"].ToObject<int>() : null;
+            int? level = p["level"] != null ? (int?)AdjustmentCollector.IntParam(p, "level", 0) : null;
             return SemanticClassifier.GetLevelSummary(Doc, level);
         }
 
@@ -5970,8 +6066,8 @@ namespace RhinoAIBridge
         {
             // Import DWG/DXF natively via Rhino command, then post-process
             var filePath = p["file_path"]?.ToString();
-            if (string.IsNullOrEmpty(filePath) || !System.IO.File.Exists(filePath))
-                return Err("file_path required and must exist");
+            if (string.IsNullOrEmpty(filePath)) return Err("file_path required", "INVALID_REQUEST");
+            if (!System.IO.File.Exists(filePath)) return Err($"File not found: {filePath}", "FILE_NOT_FOUND");
             var ext = System.IO.Path.GetExtension(filePath).ToLowerInvariant();
             if (ext != ".dwg" && ext != ".dxf")
                 return Err("Only .dwg and .dxf files supported by import_dwg");
@@ -5999,7 +6095,7 @@ namespace RhinoAIBridge
             var pt1 = p["point1"] as JObject;
             var pt2 = p["point2"] as JObject;
             double knownDistance = p["known_distance"]?.ToObject<double>() ?? 0;
-            string unit = p["unit"]?.ToString() ?? "mm";
+            string unit = AdjustmentCollector.Supplied(p, "unit", (p["unit"]?.ToString() ?? "mm").Trim().ToLowerInvariant(), "Canonical calibration unit");
             if (pt1 == null || pt2 == null || knownDistance <= 0)
                 return Err("point1, point2 (x/y/z) and known_distance required");
             var p1 = new Rhino.Geometry.Point3d(pt1["x"]?.ToObject<double>() ?? 0, pt1["y"]?.ToObject<double>() ?? 0, pt1["z"]?.ToObject<double>() ?? 0);
@@ -6013,6 +6109,8 @@ namespace RhinoAIBridge
             else if (unit == "cm") knownInModelUnits = RhinoMath.UnitScale(UnitSystem.Centimeters, Doc.ModelUnitSystem) * knownDistance;
             else if (unit == "ft") knownInModelUnits = RhinoMath.UnitScale(UnitSystem.Feet, Doc.ModelUnitSystem) * knownDistance;
             else if (unit == "in") knownInModelUnits = RhinoMath.UnitScale(UnitSystem.Inches, Doc.ModelUnitSystem) * knownDistance;
+            else AdjustmentCollector.Supplied(p, "unit", Doc.ModelUnitSystem.ToString(), "Unknown calibration unit treated as model units");
+            AdjustmentCollector.Supplied(p, "known_distance", knownInModelUnits, "Converted " + unit + " to model units");
             double scaleFactor = knownInModelUnits / measuredDistance;
             var xform = Rhino.Geometry.Transform.Scale(Rhino.Geometry.Point3d.Origin, scaleFactor);
             int scaled = 0;

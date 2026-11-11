@@ -165,7 +165,7 @@ def trace_pdf(
         return {"error": "Missing: " + ", ".join(missing), "elements": [], "metadata": {}}
 
     if not os.path.isfile(pdf_path):
-        return {"error": f"File not found: {pdf_path}", "elements": [], "metadata": {}}
+        return {"error_code": "FILE_NOT_FOUND", "error": f"File not found: {pdf_path}", "elements": [], "metadata": {}}
 
     elements = []
     is_scanned = False
@@ -453,7 +453,7 @@ def get_pdf_info(pdf_path):
     if not _HAS_FITZ:
         return {"error": "pymupdf not installed. Run: pip install pymupdf"}
     if not os.path.isfile(pdf_path):
-        return {"error": f"File not found: {pdf_path}"}
+        return {"error_code": "FILE_NOT_FOUND", "error": f"File not found: {pdf_path}"}
     try:
         doc = fitz.open(pdf_path)
         pages = []
@@ -478,7 +478,9 @@ def render_page_preview(pdf_path, page_number=0, max_size=800):
         return None
     try:
         doc = fitz.open(pdf_path)
-        page = doc[min(page_number, len(doc) - 1)]
+        from rhino_architect.results import record_adjustment
+        used_page = record_adjustment("page_number", page_number, max(0, min(page_number, len(doc) - 1)), "Clamped to available PDF page range")
+        page = doc[used_page]
         r = page.rect
         scale = min(max_size / max(r.width, r.height), 2.0)
         pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)

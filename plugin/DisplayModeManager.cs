@@ -228,7 +228,7 @@ namespace RhinoAIBridge
 
                 DisplayModeDescription mode = FindModeByName(name);
                 if (mode == null)
-                    return Error(string.Format("Display mode {0} not found.", name));
+                    return Error(string.Format("Display mode {0} not found.", name), "DISPLAY_MODE_NOT_FOUND");
 
                 var vp = doc.Views.ActiveView?.ActiveViewport;
                 if (vp == null)
@@ -298,7 +298,7 @@ namespace RhinoAIBridge
 
                 DisplayModeDescription mode = FindModeByName(name);
                 if (mode == null)
-                    return Error(string.Format("Display mode {0} not found.", name));
+                    return Error(string.Format("Display mode {0} not found.", name), "DISPLAY_MODE_NOT_FOUND");
 
                 var paramDict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
                 OverlayCallerParams(p, paramDict);
@@ -345,7 +345,7 @@ namespace RhinoAIBridge
 
                 DisplayModeDescription mode = FindModeByName(name);
                 if (mode == null)
-                    return Error(string.Format("Display mode {0} not found.", name));
+                    return Error(string.Format("Display mode {0} not found.", name), "DISPLAY_MODE_NOT_FOUND");
 
                 bool deleted = DisplayModeDescription.DeleteDisplayMode(mode.Id);
                 if (!deleted)
@@ -372,8 +372,8 @@ namespace RhinoAIBridge
             try
             {
                 string displayModeName = p["display_mode"]?.ToString();
-                int    width           = p["width"]?.ToObject<int>()  ?? 1600;
-                int    height          = p["height"]?.ToObject<int>() ?? 1200;
+                int    width           = AdjustmentCollector.IntParam(p, "width", 1600);
+                int    height          = AdjustmentCollector.IntParam(p, "height", 1200);
                 bool   restoreMode     = p["restore_mode"] == null || p["restore_mode"].ToObject<bool>();
                 string styleNotes      = p["style_notes"]?.ToString();
 
@@ -389,7 +389,7 @@ namespace RhinoAIBridge
                 {
                     DisplayModeDescription requestedMode = FindModeByName(displayModeName);
                     if (requestedMode == null)
-                        return Error(string.Format("Display mode {0} not found.", displayModeName));
+                        return Error(string.Format("Display mode {0} not found.", displayModeName), "DISPLAY_MODE_NOT_FOUND");
 
                     vp.DisplayMode = requestedMode;
                     modeUsed       = requestedMode.LocalName;
@@ -448,8 +448,8 @@ namespace RhinoAIBridge
         {
             TryOverlay(p, d, "background_color",     v => v.ToString());
             TryOverlay(p, d, "edge_color",           v => v.ToString());
-            TryOverlay(p, d, "edge_thickness",       v => v.ToObject<int>());
-            TryOverlay(p, d, "silhouette_thickness", v => v.ToObject<int>());
+            TryOverlay(p, d, "edge_thickness", v => AdjustmentCollector.Supplied(p, "edge_thickness", v.ToObject<int>(), "Rounded/coerced to an integer"));
+            TryOverlay(p, d, "silhouette_thickness", v => AdjustmentCollector.Supplied(p, "silhouette_thickness", v.ToObject<int>(), "Rounded/coerced to an integer"));
             TryOverlay(p, d, "show_edges",           v => v.ToObject<bool>());
             TryOverlay(p, d, "show_silhouettes",     v => v.ToObject<bool>());
             TryOverlay(p, d, "show_interior_edges",  v => v.ToObject<bool>());
@@ -570,7 +570,7 @@ namespace RhinoAIBridge
                     m.LocalName, name, StringComparison.OrdinalIgnoreCase));
         }
 
-        private static JObject Error(string message) =>
-            new JObject { ["status"] = "error", ["message"] = message };
+        private static JObject Error(string message, string code = "COMMAND_FAILED") =>
+            new JObject { ["status"] = "error", ["error_code"] = code, ["message"] = message };
     }
 }

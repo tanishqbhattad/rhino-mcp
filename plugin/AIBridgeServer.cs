@@ -644,7 +644,7 @@ namespace RhinoAIBridge
             // (large parametric studies ran 40-60s and had no escape hatch).
             var requested = cmd["params"]?["timeout_seconds"]?.ToObject<int?>();
             if (requested.HasValue)
-                timeoutSec = Math.Max(5, Math.Min(600, requested.Value));
+                timeoutSec = AdjustmentCollector.ClampValue(requested.Value, 5, 600);
 
             var token = OperationRegistry.TokenFor(requestId);
 

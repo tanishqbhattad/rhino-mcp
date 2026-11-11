@@ -254,7 +254,7 @@ namespace RhinoAIBridge
                 string layerName = $"Section-{label}";
                 int layerIdx = doc.Layers.FindByFullPath(layerName, RhinoMath.UnsetIntIndex);
                 if (layerIdx < 0)
-                    return new JObject { ["status"] = "error", ["message"] = $"Layer '{layerName}' not found. Create section first." };
+                    return new JObject { ["status"] = "error", ["error_code"] = "LAYER_NOT_FOUND", ["message"] = $"Layer '{layerName}' not found. Create section first." };
 
                 var layer = doc.Layers[layerIdx];
 
@@ -505,12 +505,13 @@ namespace RhinoAIBridge
                 if (floorIndex < 0) floorIndex = 0;
                 if (floorIndex >= levels.Count) floorIndex = levels.Count - 1;
 
+                AdjustmentCollector.Supplied(p, "floor", floorIndex.ToString(), "Resolved floor reference to available level index");
                 double floorZ = levels[floorIndex];
 
                 // Cut height: default 1200mm above floor in model units
                 double cutHeightModel = ConvertToModelUnits(doc, 1200);
                 if (p["cut_height_mm"] != null)
-                    cutHeightModel = ConvertToModelUnits(doc, p["cut_height_mm"].ToObject<double>());
+                    cutHeightModel = AdjustmentCollector.Supplied(p, "cut_height_mm", ConvertToModelUnits(doc, p["cut_height_mm"].ToObject<double>()), "Converted millimetres to model units");
                 else if (p["cut_height"] != null)
                     cutHeightModel = p["cut_height"].ToObject<double>(); // already in model units
 
@@ -628,6 +629,8 @@ namespace RhinoAIBridge
                         ["floor"] = i.ToString(),
                         ["capture"] = false
                     };
+                    if (p["cut_height_mm"] != null) floorP["cut_height_mm"] = p["cut_height_mm"];
+                    if (p["cut_height"] != null) floorP["cut_height"] = p["cut_height"];
                     var r = CreatePlan(floorP, doc);
                     results.Add(r);
                 }
@@ -730,7 +733,7 @@ namespace RhinoAIBridge
                 string layerName = $"Section-{label}";
                 int layerIdx = doc.Layers.FindByFullPath(layerName, RhinoMath.UnsetIntIndex);
                 if (layerIdx < 0)
-                    return new JObject { ["status"] = "error", ["message"] = $"Layer '{layerName}' not found." };
+                    return new JObject { ["status"] = "error", ["error_code"] = "LAYER_NOT_FOUND", ["message"] = $"Layer '{layerName}' not found." };
 
                 var layer = doc.Layers[layerIdx];
 

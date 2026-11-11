@@ -38,7 +38,7 @@ namespace RhinoAIBridge
 
                 Layer layer = FindLayerByName(doc, layerName);
                 if (layer == null)
-                    return Error(string.Format("Layer '{0}' not found", layerName));
+                    return Error(string.Format("Layer '{0}' not found", layerName), "LAYER_NOT_FOUND");
 
                 var mat = new Rhino.DocObjects.Material();
                 mat.Name = materialName;
@@ -148,7 +148,7 @@ namespace RhinoAIBridge
                 {
                     Layer layer = FindLayerByName(doc, layerName);
                     if (layer == null)
-                        return Error(string.Format("Layer '{0}' not found", layerName));
+                        return Error(string.Format("Layer '{0}' not found", layerName), "LAYER_NOT_FOUND");
                     matIdx = layer.RenderMaterialIndex;
                 }
                 else if (!string.IsNullOrEmpty(materialName))
@@ -165,11 +165,11 @@ namespace RhinoAIBridge
                 }
 
                 if (matIdx < 0)
-                    return Error("Material not found -- provide layer_name or material_name");
+                    return Error("Material not found -- provide layer_name or material_name", "MATERIAL_NOT_FOUND");
 
                 var mat = doc.Materials[matIdx];
                 if (mat == null)
-                    return Error(string.Format("Material at index {0} is null", matIdx));
+                    return Error(string.Format("Material at index {0} is null", matIdx), "MATERIAL_NOT_FOUND");
 
                 var updated = new Dictionary<string, object>();
 
@@ -177,7 +177,7 @@ namespace RhinoAIBridge
                 if (p["roughness"] != null)
                 {
                     double r = p["roughness"].ToObject<double>();
-                    r = Math.Max(0.0, Math.Min(1.0, r));
+                    r = AdjustmentCollector.ClampParam(p, "roughness", 0.0, 0.0, 1.0);
                     mat.ReflectionGlossiness = 1.0 - r;
                     updated["roughness"] = r;
                 }
@@ -186,7 +186,7 @@ namespace RhinoAIBridge
                 if (p["metallic"] != null)
                 {
                     double metal = p["metallic"].ToObject<double>();
-                    metal = Math.Max(0.0, Math.Min(1.0, metal));
+                    metal = AdjustmentCollector.ClampParam(p, "metallic", 0.0, 0.0, 1.0);
                     mat.Reflectivity = metal;
                     updated["metallic"] = metal;
                 }
@@ -203,7 +203,7 @@ namespace RhinoAIBridge
                 if (p["transparency"] != null)
                 {
                     double t = p["transparency"].ToObject<double>();
-                    t = Math.Max(0.0, Math.Min(1.0, t));
+                    t = AdjustmentCollector.ClampParam(p, "transparency", 0.0, 0.0, 1.0);
                     mat.Transparency = t;
                     updated["transparency"] = t;
                 }
@@ -222,6 +222,7 @@ namespace RhinoAIBridge
                     double intensity = p["emission_intensity"].ToObject<double>();
                     Color cur = mat.EmissionColor;
                     int v = (int)Math.Max(0, Math.Min(255, intensity * 255.0));
+                    AdjustmentCollector.Supplied(p, "emission_intensity", v / 255.0, "Clamped and quantised emission intensity to 8-bit color");
                     mat.EmissionColor = Color.FromArgb(cur.A, v, v, v);
                     updated["emission_intensity"] = intensity;
                 }
@@ -279,8 +280,8 @@ namespace RhinoAIBridge
             try
             {
                 bool dedupe  = p["dedupe"]?.ToObject<bool>() ?? false;
-                int  limit   = p["limit"]?.ToObject<int>()  ?? 500;
-                int  offset  = p["offset"]?.ToObject<int>() ?? 0;
+                int  limit   = AdjustmentCollector.IntParam(p, "limit", 500);
+                int  offset  = AdjustmentCollector.IntParam(p, "offset", 0);
                 bool inclObj = p["include_object_materials"]?.ToObject<bool>() ?? false;
 
                 // Build material-index to layer-names map
@@ -378,20 +379,20 @@ namespace RhinoAIBridge
                 {
                     Layer layer = FindLayerByName(doc, layerName);
                     if (layer == null)
-                        return Error(string.Format("Layer '{0}' not found", layerName));
+                        return Error(string.Format("Layer '{0}' not found", layerName), "LAYER_NOT_FOUND");
                     matIdx = layer.RenderMaterialIndex;
                 }
                 else if (p["material_index"] != null)
                 {
-                    matIdx = p["material_index"].ToObject<int>();
+                    matIdx = AdjustmentCollector.IntParam(p, "material_index", 0);
                 }
 
                 if (matIdx < 0 || matIdx >= doc.Materials.Count)
-                    return Error("Material not found -- provide layer_name or material_index");
+                    return Error("Material not found -- provide layer_name or material_index", "MATERIAL_NOT_FOUND");
 
                 var mat = doc.Materials[matIdx];
                 if (mat == null)
-                    return Error(string.Format("Material at index {0} is null or deleted", matIdx));
+                    return Error(string.Format("Material at index {0} is null or deleted", matIdx), "MATERIAL_NOT_FOUND");
 
                 var texturesJson = new JObject();
 
@@ -586,11 +587,12 @@ namespace RhinoAIBridge
         /// <summary>
         /// Builds a standard error response JObject.
         /// </summary>
-        private static JObject Error(string message)
+        private static JObject Error(string message, string code = "COMMAND_FAILED")
         {
             return new JObject
             {
                 ["status"]  = "error",
+                ["error_code"] = code,
                 ["message"] = message
             };
         }

@@ -48,6 +48,10 @@ from mcp.server.mcpserver import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
+from rhino_architect.results import result_tool, record_adjustment, current_adjustments
+from rhino_architect.errors import ERROR_CODES
+from rhino_architect import validation as V
+
 from rhino_architect.protocol import (
     RhinoCommandError,
     RhinoConnectionError,
@@ -181,6 +185,9 @@ _RAB_BOOTSTRAP = (
 # SDK v2: everything by keyword (the positional order changed), and version= or the
 # server reports an empty version in serverInfo.
 mcp = MCPServer(name="RhinoAIBridge", version=_VERSION)
+
+def _tool(**options):
+    return result_tool(mcp, **options)
 
 
 # Helpers --------------------------------------------------
@@ -1623,6 +1630,21 @@ CAPABILITIES: dict[str, Any] = {
 
 
 # Resource --------------------------------------------------
+@mcp.resource("rhino://errors")
+async def errors() -> str:
+    """Error codes, meanings, and default recovery steps."""
+    return orjson.dumps(ERROR_CODES).decode()
+
+
+@_tool(name="get_context", annotations=RO)
+async def get_context() -> dict:
+    """Read selection, active view, document units, document summary and latest checkpoint.
+
+    Each section is independent; a failed section produces a warning.
+    """
+    return await _exec_simple("get_context", {})
+
+
 @mcp.resource("rhino://capabilities")
 async def capabilities() -> str:
     """Long-tail capabilities, examples, legacy command names, preferred workflows.
@@ -1633,6 +1655,8 @@ async def capabilities() -> str:
     (list_commands) so it can never drift from the actual C# registry.
     """
     caps = dict(CAPABILITIES)
+    caps["context_tool"] = "get_context: selection, view, units, document, checkpoint; partial failures in warnings"
+    caps["errors_resource"] = "rhino://errors"
     caps["version"] = _VERSION
     caps["tool_profile"] = _TOOL_PROFILE
     caps["tool_count"] = _exposed_tool_count()
@@ -1665,7 +1689,7 @@ async def arch_defaults_resource() -> dict:
 
 # Tools --------------------------------------------------
 
-@mcp.tool(name="ping", annotations=RO)
+@_tool(name="ping", annotations=RO)
 async def ping(params: Optional[Empty] = None, ctx: Context = None) -> dict:
     """Health check — verify Rhino bridge is reachable on 127.0.0.1:9544.
 
@@ -1755,7 +1779,7 @@ async def ping(params: Optional[Empty] = None, ctx: Context = None) -> dict:
                 "client": _client_report(ctx)}
 
 
-@mcp.tool(name="query_scene", annotations=RO)
+@_tool(name="query_scene", annotations=RO)
 async def query_scene(params: QuerySceneInput) -> dict:
     """Universal scene query - replaces get_context, get_scene_summary, get_objects, list_layers.
 
@@ -1768,15 +1792,15 @@ async def query_scene(params: QuerySceneInput) -> dict:
     return await _exec_simple("query_scene", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="list_objects", annotations=RO)
+@_tool(name="list_objects", annotations=RO)
 async def list_objects(params: QuerySceneInput) -> dict:
     """McNeel-compatible alias for object listing. Uses query_scene(scope='objects')."""
     data = params.model_dump(exclude_none=True)
-    data["scope"] = "objects"
+    data["scope"] = record_adjustment("scope", params.scope, "objects", "list_objects always lists objects") if "scope" in params.model_fields_set else "objects"
     return await _exec_simple("query_scene", data)
 
 
-@mcp.tool(name="create_object", annotations=WR)
+@_tool(name="create_object", annotations=WR)
 async def create_object(params: CreateObjectInput) -> dict:
     """Universal creation tool. Prefer this over primitive-specific tools.
 
@@ -1797,10 +1821,54 @@ async def create_object(params: CreateObjectInput) -> dict:
     - type='box', params={origin:[0,0,0], size_x:8000, size_y:8000, size_z:3600}
     - type='core', params={boundary:[[9000,6000,0],[15000,6000,0],[15000,12000,0],[9000,12000,0]], height:14400}
     """
+    kind = params.type.lower()
+    problems = V.choice(kind, "type", "wall slab floor column opening window door roof mass massing building_mass core point line polyline circle arc ellipse curve box sphere cone cylinder surface".split())
+    gp = params.params
+    required = {
+        "sphere": ("radius",), "circle": ("radius",), "arc": ("radius", "angle"),
+        "cone": ("radius", "height"), "cylinder": ("radius", "height"),
+        "ellipse": ("radius_x", "radius_y"), "line": ("start", "end"),
+        "polyline": ("points",), "curve": ("points",), "surface": ("points", "count"),
+        "core": ("boundary",),
+    }.get(kind, ())
+    for key in required:
+        if key not in gp:
+            problems.append(V.problem("params." + key, "required for " + kind, "Supply params." + key + "."))
+    if "level_heights" in gp:
+        if not isinstance(gp["level_heights"], list) or not gp["level_heights"]:
+            problems.append(V.problem("params.level_heights", "requires a nonempty list", "Supply a list of positive storey heights."))
+        else:
+            for i, height in enumerate(gp["level_heights"]):
+                problems += V.positive({"height": height}, ("height",), f"params.level_heights[{i}].")
+    problems += V.positive(gp, "size_x size_y size_z width length height thickness radius radius1 radius2 radius_x radius_y level_height levels".split(), "params.")
+    # A surface takes a pair of degrees; a curve takes a scalar degree.
+    if kind != "surface":
+        problems += V.positive(gp, ("degree",), "params.")
+    for key in ("origin", "center", "start", "end", "start_point", "end_point"):
+        if key in gp:
+            problems += V.vector(gp[key], "params." + key)
+    for key in ("points", "footprint", "boundary"):
+        if key in gp:
+            points = gp[key]
+            minimum = 3 if key in ("footprint", "boundary") else 2
+            if not isinstance(points, list) or len(points) < minimum:
+                problems.append(V.problem("params." + key, "too few points", f"Supply at least {minimum} points."))
+            else:
+                for i, point in enumerate(points):
+                    problems += V.vector(point, f"params.{key}[{i}]")
+    for a, b in (("start", "end"), ("start_point", "end_point")):
+        if a in gp and b in gp and gp[a] == gp[b]:
+            problems.append(V.problem("params." + b, "coincident endpoints", "Supply distinct start and end points."))
+    for key in ("translation", "rotation"):
+        if getattr(params, key) is not None:
+            problems += V.vector(getattr(params, key), key)
+    problems += V.color(params.color)
+    if problems:
+        return V.invalid_arguments(problems)
     return await _exec_simple("create_object", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="transform_objects", annotations=WR)
+@_tool(name="transform_objects", annotations=WR)
 async def transform_objects(params: TransformObjectsInput) -> dict:
     """Universal transform tool - replaces move/rotate/scale/mirror/array.
 
@@ -1808,16 +1876,46 @@ async def transform_objects(params: TransformObjectsInput) -> dict:
     each op's output object_ids feed the next, so you can move-then-array in a single call.
 
     Selectors: 'selected', 'all', 'last_created', 'by_layer:Wall', 'by_name:Floor*', or GUIDs."""
+    problems = V.ids(params.object_ids, "object_ids")
+    ops = params.operations or [params.model_dump(exclude_none=True)]
+    for i, op in enumerate(ops):
+        prefix = f"operations[{i}]." if params.operations else ""
+        if params.operations:
+            kind = op.get("type")
+            if kind is None:
+                kind = op.get("op") if op.get("op") is not None else "move"
+            problems += V.choice(kind, prefix + "type", "move translate rotate scale mirror array align_to_grid align_grid".split())
+        for key in ("translation", "center", "base_point", "mirror_plane_start", "mirror_plane_end", "rotation", "axis"):
+            if key in op:
+                problems += V.vector(op[key], prefix + key, nonzero=key == "axis")
+        problems += V.positive(op, ("scale_factor", "count_x", "count_y", "grid_spacing"), prefix)
+        if op.get("mirror_plane_start") is not None and op.get("mirror_plane_start") == op.get("mirror_plane_end"):
+            problems.append(V.problem(prefix + "mirror_plane_end", "coincident mirror endpoints", "Supply distinct mirror endpoints."))
+    if problems:
+        return V.invalid_arguments(problems)
     return await _exec_simple("transform_objects", params.model_dump(exclude_none=True, by_alias=True))
 
 
-@mcp.tool(name="modify_object", annotations=WR)
+@_tool(name="modify_object", annotations=WR)
 async def modify_object(params: ModifyObjectInput) -> dict:
     """Rename, recolor, change layer, show/hide, or apply a simple transform to one object."""
+    problems = []
+    if not any((params.id, params.object_id, params.name)):
+        problems.append(V.problem("object_id", "missing object selector", "Supply id, object_id, or name from query_scene."))
+    for key in ("translation", "rotation"):
+        if getattr(params, key) is not None:
+            problems += V.vector(getattr(params, key), key)
+    problems += V.color(params.new_color, "new_color")
+    if params.scale is not None:
+        scales = params.scale if isinstance(params.scale, list) else [params.scale]
+        if len(scales) not in (1, 3) or any(not isinstance(v, (int, float)) or v == 0 for v in scales):
+            problems.append(V.problem("scale", "invalid scale", "Supply one or three nonzero scale factors."))
+    if problems:
+        return V.invalid_arguments(problems)
     return await _exec_simple("modify_object", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="batch", annotations=WR)
+@_tool(name="batch", annotations=WR)
 async def batch(params: BatchCommandInput, ctx: Context = None) -> dict:
     """Run many Rhino commands in one round-trip. Supports atomic rollback and $N references.
 
@@ -1853,7 +1951,7 @@ async def batch(params: BatchCommandInput, ctx: Context = None) -> dict:
 
 # Architect intelligence layer --------------------------------------------------
 
-@mcp.tool(name="derive_floors_from_mass", annotations=WR)
+@_tool(name="derive_floors_from_mass", annotations=WR)
 async def derive_floors_from_mass(params: DeriveFloorsFromMassInput, ctx: Context = None) -> dict:
     """Section a massing solid at floor heights and extrude each section into a slab.
 
@@ -1863,7 +1961,7 @@ async def derive_floors_from_mass(params: DeriveFloorsFromMassInput, ctx: Contex
         "derive_floors_from_mass", params.model_dump(exclude_none=True), ctx=ctx)
 
 
-@mcp.tool(name="create_core", annotations=WR)
+@_tool(name="create_core", annotations=WR)
 async def create_core(params: CreateCoreInput) -> dict:
     """Create a building core as a unit - perimeter walls plus lift, stair, and shaft modules.
 
@@ -1872,22 +1970,29 @@ async def create_core(params: CreateCoreInput) -> dict:
     return await _exec_simple("create_core", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="place_openings_on_facade", annotations=WR)
+@_tool(name="place_openings_on_facade", annotations=WR)
 async def place_openings_on_facade(params: PlaceOpeningsInput, ctx: Context = None) -> dict:
     """Distribute repeated openings (windows or doors) along walls at a constant rhythm.
 
     The whole facade in one call. Pass wall_ids=['by_layer:Wall'] to facade-ize every wall."""
+    problems = V.ids(params.wall_ids, "wall_ids") + V.positive(params.model_dump(), ("rhythm", "width", "height"))
+    if params.height is None and params.head <= params.sill:
+        problems.append(V.problem("head", "head must exceed sill", "Set head > sill, or supply a positive height."))
+    if params.margin is not None and params.margin < 0:
+        problems.append(V.problem("margin", "negative margin", "Supply margin >= 0."))
+    if problems:
+        return V.invalid_arguments(problems)
     return await _exec_simple(
         "place_openings_on_facade", params.model_dump(exclude_none=True), ctx=ctx)
 
 
-@mcp.tool(name="align_to_grid", annotations=WR)
+@_tool(name="align_to_grid", annotations=WR)
 async def align_to_grid(params: AlignGridInput) -> dict:
     """Snap object bounding-box centers to an architectural grid. snap_z controls vertical."""
     return await _exec_simple("align_to_grid", params.model_dump())
 
 
-@mcp.tool(name="report_areas", annotations=RO)
+@_tool(name="report_areas", annotations=RO)
 async def report_areas(params: ReportAreasInput, ctx: Context = None) -> dict:
     """GFA / NFA-style area schedule grouped by layer, level, or name.
 
@@ -1905,19 +2010,24 @@ async def report_areas(params: ReportAreasInput, ctx: Context = None) -> dict:
 
 # Layers --------------------------------------------------
 
-@mcp.tool(name="create_layer", annotations=WI)
+@_tool(name="create_layer", annotations=WI)
 async def create_layer(params: LayerInput) -> dict:
     """Create or update a layer."""
+    problems = V.color(params.color)
+    if not params.name.strip() or any(not part.strip() for part in params.name.split("::")):
+        problems.append(V.problem("name", "empty layer name/path component", "Supply a nonempty layer path."))
+    if problems:
+        return V.invalid_arguments(problems)
     return await _exec_simple("create_layer", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="setup_arch_layers", annotations=WI)
+@_tool(name="setup_arch_layers", annotations=WI)
 async def setup_arch_layers(params: SetupLayersInput) -> dict:
     """Create the standard architectural layer set: Wall, Slab, Column, Beam, Opening, Roof, Stair, etc."""
     return await _exec_simple("setup_arch_layers", {"prefix": params.prefix})
 
 
-@mcp.tool(name="batch_layer_visibility", annotations=WI)
+@_tool(name="batch_layer_visibility", annotations=WI)
 async def batch_layer_visibility(params: BatchLayerVisInput) -> dict:
     """Show/hide/isolate layers in one call."""
     return await _exec_simple("batch_layer_visibility", params.model_dump(exclude_none=True))
@@ -1925,25 +2035,25 @@ async def batch_layer_visibility(params: BatchLayerVisInput) -> dict:
 
 # Analysis --------------------------------------------------
 
-@mcp.tool(name="measure_object", annotations=RO)
+@_tool(name="measure_object", annotations=RO)
 async def measure_object(params: ObjectIdInput) -> dict:
     """Measure area, volume, length, and bounding box for one object."""
     return await _exec_simple("measure_object", {"object_id": params.object_id})
 
 
-@mcp.tool(name="measure_distance", annotations=RO)
+@_tool(name="measure_distance", annotations=RO)
 async def measure_distance(params: MeasureDistInput) -> dict:
     """Distance between two points."""
     return await _exec_simple("measure_distance", params.model_dump())
 
 
-@mcp.tool(name="check_intersection", annotations=RO)
+@_tool(name="check_intersection", annotations=RO)
 async def check_intersection(params: CheckIntInput) -> dict:
     """Check whether two Rhino objects intersect (bounding-box check)."""
     return await _exec_simple("check_intersection", params.model_dump())
 
 
-@mcp.tool(name="validate_objects", annotations=RO)
+@_tool(name="validate_objects", annotations=RO)
 async def validate_objects(params: ValidateInput) -> dict:
     """Check geometry health. Separates REAL corruption from mere openness.
 
@@ -1959,7 +2069,7 @@ async def validate_objects(params: ValidateInput) -> dict:
     return await _exec_simple("validate_objects", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="assert_geometry", annotations=RO)
+@_tool(name="assert_geometry", annotations=RO)
 async def assert_geometry(params: AssertGeometryInput) -> dict:
     """Assert what the geometry MEANS - catches the errors brep validity cannot.
 
@@ -1981,7 +2091,7 @@ async def assert_geometry(params: AssertGeometryInput) -> dict:
     return await _exec_simple("assert_geometry", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="assert_dimensions", annotations=RO)
+@_tool(name="assert_dimensions", annotations=RO)
 async def assert_dimensions(params: AssertDimensionsInput) -> dict:
     """Check measured dimensions against the brief - target vs actual vs deviation.
 
@@ -1994,7 +2104,7 @@ async def assert_dimensions(params: AssertDimensionsInput) -> dict:
     return await _exec_simple("assert_dimensions", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="capture_elevations", annotations=RO)
+@_tool(name="capture_elevations", annotations=RO)
 async def capture_elevations(params: CaptureElevationsInput) -> Any:
     """A full orthographic set (N/S/E/W + plan + hero) in one call, consistently framed.
 
@@ -2015,7 +2125,7 @@ async def capture_elevations(params: CaptureElevationsInput) -> Any:
     return content
 
 
-@mcp.tool(name="find_unsupported", annotations=RO)
+@_tool(name="find_unsupported", annotations=RO)
 async def find_unsupported(params: FindUnsupportedInput) -> dict:
     """Find objects floating in space - nothing beneath them within max_gap.
 
@@ -2026,7 +2136,7 @@ async def find_unsupported(params: FindUnsupportedInput) -> dict:
     return await _exec_simple("find_unsupported", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="section_preview", annotations=RO)
+@_tool(name="section_preview", annotations=RO)
 async def section_preview(params: SectionPreviewInput) -> Any:
     """Cheap interior inspection: clip at a station, look square at the cut, restore.
 
@@ -2049,7 +2159,7 @@ _MODULE_NAME_OK = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RESERVED_MODULES = {"rab", "os", "sys", "io", "re", "math", "json", "Rhino", "System"}
 
 
-@mcp.tool(name="write_module", annotations=WI)
+@_tool(name="write_module", annotations=WI)
 async def write_module(params: WriteModuleInput) -> dict:
     """Save a reusable Python module that execute_script can import.
 
@@ -2067,7 +2177,7 @@ async def write_module(params: WriteModuleInput) -> dict:
     NOTE: `rab.use(name)` re-imports the module fresh, which discards any runtime
     monkey-patching you did to it — re-apply patches after reloading, or better,
     put the parameter you are iterating on in the module itself."""
-    name = params.name.strip()
+    name = record_adjustment("name", params.name, params.name.strip(), "Removed surrounding whitespace")
     if not _MODULE_NAME_OK.match(name):
         return {"status": "error", "error_code": "INVALID_MODULE_NAME",
                 "message": "Module names must be a valid Python identifier (letters, digits, underscore; no .py)."}
@@ -2105,7 +2215,7 @@ async def write_module(params: WriteModuleInput) -> dict:
     return out
 
 
-@mcp.tool(name="list_modules", annotations=RO)
+@_tool(name="list_modules", annotations=RO)
 async def list_modules(params: Optional[Empty] = None) -> dict:
     """List reusable modules available to execute_script (written via write_module)."""
     d = _aibridge_dir()
@@ -2123,10 +2233,11 @@ async def list_modules(params: Optional[Empty] = None) -> dict:
     return {"status": "ok", "modules": mods, "count": len(mods), "directory": str(d)}
 
 
-@mcp.tool(name="read_module", annotations=RO)
+@_tool(name="read_module", annotations=RO)
 async def read_module(params: ModuleNameInput) -> dict:
     """Read back the source of a saved module."""
-    path = _aibridge_dir() / f"{params.name.strip()}.py"
+    name = record_adjustment("name", params.name, params.name.strip(), "Removed surrounding whitespace")
+    path = _aibridge_dir() / f"{name}.py"
     if not path.is_file():
         return {"status": "error", "error_code": "MODULE_NOT_FOUND",
                 "message": f"No module '{params.name}'. Call list_modules to see what exists."}
@@ -2134,7 +2245,7 @@ async def read_module(params: ModuleNameInput) -> dict:
             "source": path.read_text(encoding="utf-8")}
 
 
-@mcp.tool(name="detect_clashes", annotations=RO)
+@_tool(name="detect_clashes", annotations=RO)
 async def detect_clashes(params: DetectClashesInput, ctx: Context = None) -> dict:
     """Real clash / coordination check. Broad phase: an RTree over bounding boxes finds candidate
     pairs; narrow phase: a true Brep-Brep intersection (not just bbox overlap) with tolerance
@@ -2144,7 +2255,7 @@ async def detect_clashes(params: DetectClashesInput, ctx: Context = None) -> dic
     return await _exec_simple("detect_clashes", params.model_dump(exclude_none=True), ctx=ctx)
 
 
-@mcp.tool(name="select_by_semantic", annotations=RO)
+@_tool(name="select_by_semantic", annotations=RO)
 async def select_by_semantic(params: SemanticSelectInput) -> dict:
     """Semantic selection by type + level + facing orientation -- e.g. 'all south-facing windows on
     level 3' is type='opening', level=3, orientation='S'. Orientation is derived from each element's
@@ -2155,7 +2266,7 @@ async def select_by_semantic(params: SemanticSelectInput) -> dict:
 
 # Viewport --------------------------------------------------
 
-@mcp.tool(name="capture_viewport", annotations=RO)
+@_tool(name="capture_viewport", annotations=RO)
 async def capture_viewport(params: CaptureInput) -> Any:
     """Capture the active viewport as JPEG (default for shaded) or PNG (default for wireframe).
 
@@ -2185,7 +2296,7 @@ async def capture_viewport(params: CaptureInput) -> Any:
     return result if as_json else _as_mcp_image(result)
 
 
-@mcp.tool(name="capture_viewport_json", annotations=RO)
+@_tool(name="capture_viewport_json", annotations=RO)
 async def capture_viewport_json(params: CaptureInput) -> dict:
     """Capture the viewport and return the full JSON payload with base64 + metadata.
 
@@ -2199,7 +2310,7 @@ async def capture_viewport_json(params: CaptureInput) -> dict:
     return await _exec_simple("capture_viewport", payload)
 
 
-@mcp.tool(name="get_viewport_image", annotations=RO)
+@_tool(name="get_viewport_image", annotations=RO)
 async def get_viewport_image(params: CaptureInput) -> Any:
     """McNeel-compatible viewport capture: returns metadata text plus an image content block."""
     payload = params.model_dump(exclude_none=True)
@@ -2213,7 +2324,7 @@ async def get_viewport_image(params: CaptureInput) -> Any:
     return _image_with_metadata(result)
 
 
-@mcp.tool(name="capture_inspection_view", annotations=RO)
+@_tool(name="capture_inspection_view", annotations=RO)
 async def capture_inspection_view(params: InspectionCaptureInput) -> Any:
     """Temporarily inspect from a requested camera, return an image, then restore the viewport.
 
@@ -2224,7 +2335,7 @@ async def capture_inspection_view(params: InspectionCaptureInput) -> Any:
     return result if as_json else _as_mcp_image(result)
 
 
-@mcp.tool(name="capture_inspection_view_json", annotations=RO)
+@_tool(name="capture_inspection_view_json", annotations=RO)
 async def capture_inspection_view_json(params: InspectionCaptureInput) -> dict:
     """Inspection capture with full JSON metadata instead of image-only content.
 
@@ -2234,7 +2345,7 @@ async def capture_inspection_view_json(params: InspectionCaptureInput) -> dict:
     return await _exec_simple("capture_inspection_view", payload)
 
 
-@mcp.tool(name="capture_review_set", annotations=RO)
+@_tool(name="capture_review_set", annotations=RO)
 async def capture_review_set(params: ReviewCaptureInput) -> Any:
     """Capture a multi-angle architectural review set in one call.
 
@@ -2289,7 +2400,18 @@ async def capture_review_set(params: ReviewCaptureInput) -> Any:
         },
     }
 
+    review_adjustments = []
+    if params.distance is not None and params.distance != distance:
+        review_adjustments.append(dict(param="distance", requested=params.distance, used=distance,
+                                       reason="Replaced zero distance with scene framing default"))
+    for requested in params.views:
+        used = requested.strip().lower()
+        if requested != used:
+            item = dict(param="views", requested=requested, used=used, reason="Canonical view name")
+            if item not in review_adjustments:
+                review_adjustments.append(item)
     content: list[Any] = [{
+        **({"adjusted": review_adjustments} if review_adjustments else {}),
         "status": "ok",
         "review_set": params.views,
         "target": target,
@@ -2311,7 +2433,7 @@ async def capture_review_set(params: ReviewCaptureInput) -> Any:
     return content
 
 
-@mcp.tool(name="compare_before_after", annotations=WR)
+@_tool(name="compare_before_after", annotations=WR)
 async def compare_before_after(params: BeforeAfterInput) -> Any:
     """Capture before, run a batch, capture after, and return visual diff metrics.
 
@@ -2354,31 +2476,32 @@ async def compare_before_after(params: BeforeAfterInput) -> Any:
     return content
 
 
-@mcp.tool(name="set_view", annotations=WI)
+@_tool(name="set_view", annotations=WI)
 async def set_view(params: ViewInput) -> dict:
     """Switch viewport to a named projection: Top, Front, Right, Left, Back, Perspective."""
+    # The plugin accepts any name and reports its Perspective fallback.
     return await _exec_simple("set_view", params.model_dump())
 
 
-@mcp.tool(name="set_display_mode", annotations=WI)
+@_tool(name="set_display_mode", annotations=WI)
 async def set_display_mode(params: DisplayInput) -> dict:
     """Set the active viewport display mode: Wireframe, Shaded, Rendered, Arctic, Ghosted, etc."""
     return await _exec_simple("set_display_mode", params.model_dump())
 
 
-@mcp.tool(name="select_objects", annotations=WI)
+@_tool(name="select_objects", annotations=WI)
 async def select_objects(params: SelectInput) -> dict:
     """Select objects by GUID. clear_selection=True (default) deselects everything first."""
     return await _exec_simple("select_objects", params.model_dump())
 
 
-@mcp.tool(name="set_selection", annotations=WI)
+@_tool(name="set_selection", annotations=WI)
 async def set_selection(params: SelectInput) -> dict:
     """McNeel-compatible alias for selecting objects by GUID."""
     return await _exec_simple("select_objects", params.model_dump())
 
 
-@mcp.tool(name="set_camera", annotations=WI)
+@_tool(name="set_camera", annotations=WI)
 async def set_camera(params: SetCameraInput) -> dict:
     """Precisely position the viewport camera.
 
@@ -2392,36 +2515,43 @@ async def set_camera(params: SetCameraInput) -> dict:
     Examples:
         set_camera(location=[10000, -15000, 8000], target=[0, 0, 3000])
         set_camera(box_min=[0,0,0], box_max=[12000,8000,15000], projection="perspective")"""
+    problems = V.positive(params.model_dump(), ("lens_length",))
+    for key in ("location", "target", "box_min", "box_max"):
+        if getattr(params, key) is not None:
+            problems += V.vector(getattr(params, key), key)
+    # Unknown projection strings preserve the active plugin projection.
+    # fit is server-only: it selects a framing mode only when both are given.
+    if params.location is not None and params.location == params.target:
+        problems.append(V.problem("target", "camera location equals target", "Supply a target different from location."))
+    if params.box_min is not None and params.box_max is not None and len(params.box_min) == len(params.box_max) == 3:
+        if any(lo > hi for lo, hi in zip(params.box_min, params.box_max)) or params.box_min == params.box_max:
+            problems.append(V.problem("box_max", "unordered or degenerate bounding box", "Supply ordered corners with nonzero extent on at least one axis."))
     data = params.model_dump(exclude_none=True)
     fit = data.pop("fit", None)
-    has_box = "box_min" in data or "box_max" in data
-    has_cam = "location" in data or "target" in data
+    if fit is not None:
+        canonical_fit = fit.lower()
+        record_adjustment("fit", fit, canonical_fit, "Canonical framing mode")
+        fit = canonical_fit
+    has_box = params.box_min is not None or params.box_max is not None
+    has_cam = params.location is not None or params.target is not None
+    if has_box and has_cam and fit not in ("bbox", "camera"):
+        problems.append(V.problem("fit", "ambiguous camera and bbox modes", "Pass fit='bbox' or fit='camera', or supply only one mode."))
+    if has_box and not (params.box_min is not None and params.box_max is not None):
+        problems.append(V.problem("box_max" if params.box_max is None else "box_min", "incomplete bounding box", "Supply both box_min and box_max."))
+    if has_cam and not (params.location is not None and params.target is not None):
+        problems.append(V.problem("target" if params.target is None else "location", "incomplete camera", "Supply both location and target."))
+    if not has_box and not has_cam:
+        problems.append(V.problem("location", "missing camera framing", "Supply location/target or box_min/box_max."))
+    if problems:
+        return V.invalid_arguments(problems)
     if has_box and has_cam:
-        if fit == "bbox":
-            data.pop("location", None)
-            data.pop("target", None)
-        elif fit == "camera":
-            data.pop("box_min", None)
-            data.pop("box_max", None)
-        else:
-            return {
-                "status": "error",
-                "error_code": "AMBIGUOUS_CAMERA",
-                "message": "set_camera received BOTH a bounding box (box_min/box_max) and an explicit camera "
-                           "(location/target). These are different framing modes.",
-                "retry_hint": "Pass fit='bbox' or fit='camera' to choose, or send only one mode's parameters.",
-            }
-    if has_box and not ("box_min" in data and "box_max" in data):
-        return {
-            "status": "error",
-            "error_code": "INCOMPLETE_BBOX",
-            "message": "Bbox framing needs BOTH box_min and box_max.",
-            "retry_hint": "Supply the missing corner, or switch to location/target.",
-        }
+        ignored = ("location", "target") if fit == "bbox" else ("box_min", "box_max")
+        for key in ignored:
+            record_adjustment(key, data.pop(key, None), None, f"Ignored because fit={fit!r} selected the other framing mode")
     return await _exec_simple("set_camera", data)
 
 
-@mcp.tool(name="get_rhino_commands", annotations=RO)
+@_tool(name="get_rhino_commands", annotations=RO)
 async def get_rhino_commands(params: GetRhinoCommandsInput) -> dict:
     """List all registered Rhino command names (live, not hardcoded).
 
@@ -2432,79 +2562,92 @@ async def get_rhino_commands(params: GetRhinoCommandsInput) -> dict:
 
 # Geometry ops --------------------------------------------------
 
-@mcp.tool(name="get_cross_section", annotations=WR)
+@_tool(name="get_cross_section", annotations=WR)
 async def get_cross_section(params: CrossSectionInput) -> dict:
     """Cut a solid at a Z height and return section curves - useful for plan views."""
     return await _exec_simple("get_cross_section", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="get_section_profile", annotations=RO)
+@_tool(name="get_section_profile", annotations=RO)
 async def get_section_profile(params: SectionProfileInput) -> dict:
     """Return a read-only section profile as polylines + SVG, without adding Rhino objects."""
     return await _exec_simple("get_section_profile", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="get_silhouette", annotations=RO)
+@_tool(name="get_silhouette", annotations=RO)
 async def get_silhouette(params: SilhouetteInput) -> dict:
     """Return cheap directional silhouette feedback as SVG/polyline rectangles."""
     return await _exec_simple("get_silhouette", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="loft_surface", annotations=WR)
+@_tool(name="loft_surface", annotations=WR)
 async def loft_surface(params: LoftInput) -> dict:
     """Create one or more lofted Breps/surfaces from ordered curve ids."""
+    # The plugin maps unknown integers to Normal and reports the adjustment.
+    problems = V.ids(params.curve_ids, "curve_ids", 2)
+    if problems:
+        return V.invalid_arguments(problems)
     return await _exec_simple("loft_surface", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="sweep1", annotations=WR)
+@_tool(name="sweep1", annotations=WR)
 async def sweep1(params: Sweep1Input) -> dict:
     """Create a one-rail sweep from a rail curve and one or more profile curves."""
     return await _exec_simple("sweep1", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="sweep2", annotations=WR)
+@_tool(name="sweep2", annotations=WR)
 async def sweep2(params: Sweep2Input) -> dict:
     """Create a two-rail sweep from two rail curves and one or more profile curves."""
     return await _exec_simple("sweep2", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="pipe_curve", annotations=WR)
+@_tool(name="pipe_curve", annotations=WR)
 async def pipe_curve(params: PipeInput) -> dict:
     """Create a pipe Brep around a curve."""
     return await _exec_simple("pipe_curve", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="extrude_curve", annotations=WR)
+@_tool(name="extrude_curve", annotations=WR)
 async def extrude_curve(params: ExtrudeCurveInput) -> dict:
     """Extrude a curve along a vector, optionally capping closed profiles."""
+    problems = V.ids([params.curve_id], "curve_id") + V.vector(params.direction, "direction", nonzero=True)
+    if problems:
+        return V.invalid_arguments(problems)
     return await _exec_simple("extrude_curve", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="network_surface", annotations=WR)
+@_tool(name="network_surface", annotations=WR)
 async def network_surface(params: NetworkSurfaceInput) -> dict:
     """Create an edge/network surface from boundary or section curves."""
     return await _exec_simple("network_surface", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="sphere_patch", annotations=WR)
+@_tool(name="sphere_patch", annotations=WR)
 async def sphere_patch(params: SpherePatchInput) -> dict:
     """Create a rectangular patch sampled from a sphere, useful for shell studies."""
     return await _exec_simple("sphere_patch", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="trim_with_planes", annotations=WR)
+@_tool(name="trim_with_planes", annotations=WR)
 async def trim_with_planes(params: TrimWithPlanesInput) -> dict:
     """Trim a Brep by one or more half-space planes. Auto-checkpoints by default."""
     return await _exec_simple("trim_with_planes", params.model_dump(exclude_none=True))
 
 
-@mcp.tool(name="boolean_operation", annotations=WR)
+@_tool(name="boolean_operation", annotations=WR)
 async def boolean_operation(params: BooleanInput) -> dict:
     """Boolean union / difference / intersection between two objects."""
+    problems = V.choice(params.operation.lower(), "operation", ("union", "difference", "intersection"))
+    problems += V.ids([params.object_id_a], "object_id_a") + V.ids([params.object_id_b], "object_id_b")
+    if params.object_id_a and params.object_id_a == params.object_id_b:
+        problems.append(V.problem("object_id_b", "same operand twice", "Supply two different object ids."))
+    if problems:
+        return V.invalid_arguments(problems)
     return await _exec_simple("boolean_operation", params.model_dump())
 
 
-@mcp.tool(name="delete_objects", annotations=WR)
+@_tool(name="delete_objects", annotations=WR)
 async def delete_objects(
     params: DeleteInput,
     ctx: Context = None,
@@ -2529,7 +2672,7 @@ async def delete_objects(
 
 # Escape hatches --------------------------------------------------
 
-@mcp.tool(name="execute_script", annotations=WR)
+@_tool(name="execute_script", annotations=WR)
 async def execute_script(params: ScriptInput, ctx: Context = None) -> dict:
     """Run arbitrary Python inside Rhino. Powerful escape hatch — prefer structured tools.
 
@@ -2582,13 +2725,13 @@ async def execute_script(params: ScriptInput, ctx: Context = None) -> dict:
     return result
 
 
-@mcp.tool(name="run_python", annotations=WR)
+@_tool(name="run_python", annotations=WR)
 async def run_python(params: ScriptInput) -> dict:
     """McNeel-compatible alias for execute_script. Prefer structured tools when possible."""
     return await execute_script(params)
 
 
-@mcp.tool(name="execute_python3", annotations=WR)
+@_tool(name="execute_python3", annotations=WR)
 async def execute_python3(params: Python3Input, ctx: Context = None) -> dict:
     """Run CPython 3 inside Rhino through the plugin's in-process Script Editor runner.
 
@@ -2746,13 +2889,13 @@ async def execute_python3(params: Python3Input, ctx: Context = None) -> dict:
             shutil.rmtree(work, ignore_errors=True)
 
 
-@mcp.tool(name="undo", annotations=WI)
+@_tool(name="undo", annotations=WI)
 async def undo(params: UndoInput) -> dict:
     """Undo one or more Rhino operations."""
     return await _exec_simple("undo", params.model_dump())
 
 
-@mcp.tool(name="get_log", annotations=RO)
+@_tool(name="get_log", annotations=RO)
 async def get_log(params: LogInput) -> dict:
     """Fetch recent bridge log entries for debugging.
 
@@ -2763,7 +2906,7 @@ async def get_log(params: LogInput) -> dict:
 
 # Materials --------------------------------------------------
 
-@mcp.tool(name="set_layer_material", annotations=WI)
+@_tool(name="set_layer_material", annotations=WI)
 async def set_layer_material(params: LayerMaterialInput) -> dict:
     """Set PBR material properties on a layer - color, roughness, metallic, opacity, emission.
 
@@ -2778,7 +2921,7 @@ async def set_layer_material(params: LayerMaterialInput) -> dict:
 
 # Native commands --------------------------------------------------
 
-@mcp.tool(name="run_command", annotations=WR)
+@_tool(name="run_command", annotations=WR)
 async def run_command(params: RunCommandInput) -> dict:
     """Execute any Rhino command string via RhinoApp.RunScript.
 
@@ -2802,9 +2945,20 @@ async def run_command(params: RunCommandInput) -> dict:
 # SECTIONS & PLANS
 # =============================================================================
 
-@mcp.tool(name="create_section", annotations=WR)
+@_tool(name="create_section", annotations=WR)
 async def create_section(label: str = "", start_x: Optional[float] = None, start_y: Optional[float] = None, start_z: Optional[float] = None, end_x: Optional[float] = None, end_y: Optional[float] = None, end_z: Optional[float] = None, view_side: str = "left") -> dict:
     """Create an architectural section line with arrowheads on a dedicated layer. The model will place a default section line at the model center — reposition it and call cut_section when satisfied."""
+    # The plugin treats every value other than case-insensitive right as left.
+    problems = []
+    coordinates = dict(start_x=start_x, start_y=start_y, start_z=start_z, end_x=end_x, end_y=end_y, end_z=end_z)
+    if any(v is not None for v in coordinates.values()):
+        for key in ("start_x", "start_y", "end_x", "end_y"):
+            if coordinates[key] is None:
+                problems.append(V.problem(key, "incomplete section line", f"Supply {key}."))
+        if start_x == end_x and start_y == end_y:
+            problems.append(V.problem("end_x", "zero-length section line", "Supply distinct XY endpoints."))
+    if problems:
+        return V.invalid_arguments(problems)
     params = {"view_side": view_side}
     if label: params["label"] = label
     if start_x is not None: params["start_point"] = {"x": start_x, "y": start_y or 0, "z": start_z or 0}
@@ -2812,7 +2966,7 @@ async def create_section(label: str = "", start_x: Optional[float] = None, start
     return await _exec_simple("create_section", params)
 
 
-@mcp.tool(name="create_elevation", annotations=WR)
+@_tool(name="create_elevation", annotations=WR)
 async def create_elevation(label: str = "", direction: str = "north", offset: Optional[float] = None) -> dict:
     """Create an elevation marker for the specified direction (north/south/east/west)."""
     params = {"direction": direction}
@@ -2821,37 +2975,37 @@ async def create_elevation(label: str = "", direction: str = "north", offset: Op
     return await _exec_simple("create_elevation", params)
 
 
-@mcp.tool(name="cut_section", annotations=WR)
+@_tool(name="cut_section", annotations=WR)
 async def cut_section(label: str, capture: bool = True, restore_view: bool = True) -> dict:
     """Cut the named section, optionally capture it, and restore the user's viewport by default."""
     return await _exec_simple("cut_section", {"label": label, "capture": capture, "restore_view": restore_view})
 
 
-@mcp.tool(name="align_view_to_section", annotations=WI)
+@_tool(name="align_view_to_section", annotations=WI)
 async def align_view_to_section(label: str) -> dict:
     """Align the viewport camera perpendicular to the named section/elevation cut plane."""
     return await _exec_simple("align_view_to_section", {"label": label})
 
 
-@mcp.tool(name="create_plan", annotations=WR)
+@_tool(name="create_plan", annotations=WR)
 async def create_plan(floor: str, cut_height_mm: float = 1200.0, capture: bool = True, restore_view: bool = True) -> dict:
     """Generate a floor plan, optionally capture it, and restore the user's viewport by default."""
     return await _exec_simple("create_plan", {"floor": floor, "cut_height_mm": cut_height_mm, "capture": capture, "restore_view": restore_view})
 
 
-@mcp.tool(name="create_all_plans", annotations=WR)
+@_tool(name="create_all_plans", annotations=WR)
 async def create_all_plans(cut_height_mm: float = 1200.0, capture: bool = True) -> dict:
     """Generate floor plans for ALL detected floor levels simultaneously."""
     return await _exec_simple("create_all_plans", {"cut_height_mm": cut_height_mm, "capture": capture})
 
 
-@mcp.tool(name="list_sections", annotations=RO)
+@_tool(name="list_sections", annotations=RO)
 async def list_sections() -> dict:
     """List all sections, elevations, and plans currently defined in the model."""
     return await _exec_simple("list_sections", {})
 
 
-@mcp.tool(name="update_section", annotations=WR)
+@_tool(name="update_section", annotations=WR)
 async def update_section(label: str, start_x: Optional[float] = None, start_y: Optional[float] = None, start_z: Optional[float] = None, end_x: Optional[float] = None, end_y: Optional[float] = None, end_z: Optional[float] = None) -> dict:
     """Reposition an existing section line and re-cut."""
     params = {"label": label}
@@ -2860,7 +3014,7 @@ async def update_section(label: str, start_x: Optional[float] = None, start_y: O
     return await _exec_simple("update_section", params)
 
 
-@mcp.tool(name="remove_section", annotations=DE)
+@_tool(name="remove_section", annotations=DE)
 async def remove_section(label: str) -> dict:
     """Remove a section, elevation, or plan layer and its clipping plane."""
     return await _exec_simple("remove_section", {"label": label})
@@ -2870,7 +3024,7 @@ async def remove_section(label: str) -> dict:
 # ILLUSTRATION & DISPLAY MODES
 # =============================================================================
 
-@mcp.tool(name="create_display_mode", annotations=WR)
+@_tool(name="create_display_mode", annotations=WR)
 async def create_display_mode(name: str, preset: str = "", base_mode: str = "", background_color: str = "", edge_color: str = "", edge_thickness: Optional[int] = None, silhouette_thickness: Optional[int] = None, show_edges: Optional[bool] = None, show_silhouettes: Optional[bool] = None, shading_enabled: Optional[bool] = None) -> dict:
     """Create a custom Rhino display mode for illustration. Presets: diagram, technical, blueprint, sketch, axonometric, atmospheric, monochrome, cutaway."""
     params = {"name": name}
@@ -2886,19 +3040,19 @@ async def create_display_mode(name: str, preset: str = "", base_mode: str = "", 
     return await _exec_simple("create_display_mode", params)
 
 
-@mcp.tool(name="apply_display_mode", annotations=WI)
+@_tool(name="apply_display_mode", annotations=WI)
 async def apply_display_mode(name: str) -> dict:
     """Apply a display mode (built-in or custom AI- mode) to the active viewport."""
     return await _exec_simple("apply_display_mode", {"name": name})
 
 
-@mcp.tool(name="list_display_modes", annotations=RO)
+@_tool(name="list_display_modes", annotations=RO)
 async def list_display_modes() -> dict:
     """List all available display modes including custom AI-created ones."""
     return await _exec_simple("list_display_modes", {})
 
 
-@mcp.tool(name="adjust_display_mode", annotations=WR)
+@_tool(name="adjust_display_mode", annotations=WR)
 async def adjust_display_mode(name: str, background_color: str = "", edge_color: str = "", edge_thickness: Optional[int] = None, silhouette_thickness: Optional[int] = None) -> dict:
     """Adjust parameters of an existing custom AI display mode."""
     params = {"name": name}
@@ -2909,13 +3063,13 @@ async def adjust_display_mode(name: str, background_color: str = "", edge_color:
     return await _exec_simple("adjust_display_mode", params)
 
 
-@mcp.tool(name="delete_display_mode", annotations=DE)
+@_tool(name="delete_display_mode", annotations=DE)
 async def delete_display_mode(name: str) -> dict:
     """Delete a custom AI display mode (only AI- prefixed modes can be deleted)."""
     return await _exec_simple("delete_display_mode", {"name": name})
 
 
-@mcp.tool(name="capture_illustration", annotations=RO)
+@_tool(name="capture_illustration", annotations=RO)
 async def capture_illustration(display_mode: str = "", width: int = 1600, height: int = 1200, style_notes: str = "", restore_mode: bool = True) -> dict:
     """Capture the viewport as an illustration using the specified or current display mode."""
     params = {"width": width, "height": height, "restore_mode": restore_mode}
@@ -2928,7 +3082,7 @@ async def capture_illustration(display_mode: str = "", width: int = 1600, height
 # MATERIAL INTELLIGENCE
 # =============================================================================
 
-@mcp.tool(name="search_materials", annotations=RO)
+@_tool(name="search_materials", annotations=RO)
 async def search_materials(keyword: str, limit: int = 5) -> dict:
     """Search AmbientCG for PBR materials matching keyword. Returns candidates with names, preview info, and real-world dimensions. Call download_material with a specific asset_id to proceed."""
     try:
@@ -2939,7 +3093,7 @@ async def search_materials(keyword: str, limit: int = 5) -> dict:
         return {"status": "error", "message": str(e)}
 
 
-@mcp.tool(name="download_material", annotations=WR)
+@_tool(name="download_material", annotations=WR)
 async def download_material(asset_id: str, layer_name: str, resolution: str = "2K", confirmed: bool = False) -> dict:
     """
     Download and apply a PBR material from AmbientCG to a Rhino layer.
@@ -2953,7 +3107,7 @@ async def download_material(asset_id: str, layer_name: str, resolution: str = "2
         from rhino_architect.material_downloader import get_material_info, download_material as _download, compute_uv_repeat
         info = get_material_info(asset_id)
         if not info:
-            return {"status": "error", "message": f"Asset {asset_id} not found"}
+            return {"status": "error", "error_code": "ASSET_NOT_FOUND", "message": f"Asset {asset_id} not found"}
 
         # Preview mode — return info without downloading
         if not confirmed:
@@ -2993,7 +3147,7 @@ async def download_material(asset_id: str, layer_name: str, resolution: str = "2
         return {"status": "error", "message": str(e)}
 
 
-@mcp.tool(name="edit_material", annotations=WR)
+@_tool(name="edit_material", annotations=WR)
 async def edit_material(layer_name: str = "", material_name: str = "", roughness: Optional[float] = None, metallic: Optional[float] = None, diffuse_color: str = "", transparency: Optional[float] = None, texture_scale: Optional[float] = None, texture_rotation: Optional[float] = None) -> dict:
     """Edit properties of an existing Rhino render material on a layer."""
     params = {}
@@ -3008,13 +3162,13 @@ async def edit_material(layer_name: str = "", material_name: str = "", roughness
     return await _exec_simple("edit_material", params)
 
 
-@mcp.tool(name="list_materials", annotations=RO)
+@_tool(name="list_materials", annotations=RO)
 async def list_materials() -> dict:
     """List all render materials in the current Rhino document."""
     return await _exec_simple("list_materials", {})
 
 
-@mcp.tool(name="get_material", annotations=RO)
+@_tool(name="get_material", annotations=RO)
 async def get_material(layer_name: str = "", material_index: Optional[int] = None) -> dict:
     """Get full properties of a render material by layer name or material index."""
     params = {}
@@ -3027,13 +3181,13 @@ async def get_material(layer_name: str = "", material_index: Optional[int] = Non
 # FILE TRACING
 # =============================================================================
 
-@mcp.tool(name="import_dwg", annotations=WR)
+@_tool(name="import_dwg", annotations=WR)
 async def import_dwg(file_path: str) -> dict:
     """Import a DWG or DXF file into Rhino using the native importer (100% accurate, no AI interpretation). Post-processes imported geometry."""
     return await _exec_simple("import_dwg", {"file_path": file_path})
 
 
-@mcp.tool(name="calibrate_scale", annotations=WR)
+@_tool(name="calibrate_scale", annotations=WR)
 async def calibrate_scale(point1_x: float, point1_y: float, point1_z: float, point2_x: float, point2_y: float, point2_z: float, known_distance: float, unit: str = "mm") -> dict:
     """Calibrate model scale by specifying two points and their known real-world distance. Rescales all geometry to match. Use after importing or tracing files that may be at wrong scale."""
     return await _exec_simple("calibrate_scale", {
@@ -3048,7 +3202,7 @@ async def calibrate_scale(point1_x: float, point1_y: float, point1_z: float, poi
 # PDF / FILE TRACING TOOLS  (v4.7)
 # =============================================================================
 
-@mcp.tool(name="get_pdf_info", annotations=RO)
+@_tool(name="get_pdf_info", annotations=RO)
 async def get_pdf_info(pdf_path: str) -> dict:
     """Inspect a PDF file: page count, page sizes in mm, vector/text content flag.
 
@@ -3065,7 +3219,7 @@ async def get_pdf_info(pdf_path: str) -> dict:
         return {"error": str(e)}
 
 
-@mcp.tool(name="preview_pdf_page", annotations=RO)
+@_tool(name="preview_pdf_page", annotations=RO)
 async def preview_pdf_page(pdf_path: str, page_number: int = 0) -> Any:
     """Render a PDF page as a base64 PNG thumbnail for previewing before tracing.
 
@@ -3077,27 +3231,32 @@ async def preview_pdf_page(pdf_path: str, page_number: int = 0) -> Any:
         from rhino_architect.pdf_tracer import render_page_preview
         b64 = await asyncio.to_thread(render_page_preview, pdf_path, page_number)
         if b64:
-            return Image(data=base64.b64decode(b64), format="png")
+            image = Image(data=base64.b64decode(b64), format="png")
+            adjustments = current_adjustments()
+            if adjustments:
+                return [{"status": "ok", "adjusted": adjustments}, image]
+            return image
         return {"error": "Could not render page"}
     except ImportError as e:
         return {"error": str(e)}
 
 
-@mcp.tool(name="preview_pdf_page_json", annotations=RO)
+@_tool(name="preview_pdf_page_json", annotations=RO)
 async def preview_pdf_page_json(pdf_path: str, page_number: int = 0) -> dict:
     """Render a PDF page and return base64 JSON metadata instead of MCP image content."""
     try:
         from rhino_architect.pdf_tracer import render_page_preview
         b64 = await asyncio.to_thread(render_page_preview, pdf_path, page_number)
         if b64:
-            return {"status": "ok", "page": page_number, "image_base64": b64, "format": "png",
+            used_page = next((a["used"] for a in current_adjustments() if a["param"] == "page_number"), page_number)
+            return {"status": "ok", "page": used_page, "image_base64": b64, "format": "png",
                     "note": "Render the image to confirm the page looks correct before tracing."}
         return {"status": "error", "error_code": "CAPTURE_FAILED", "message": "Could not render page"}
     except ImportError as e:
         return {"status": "error", "error_code": "MISSING_DEPENDENCY", "message": str(e)}
 
 
-@mcp.tool(name="trace_pdf", annotations=WR)
+@_tool(name="trace_pdf", annotations=WR)
 async def trace_pdf(
     pdf_path: str,
     page_number: int = 0,
@@ -3143,6 +3302,11 @@ async def trace_pdf(
             "note": "This is NOT your system Python or Codex Python — it\'s the MCP bridge\'s own venv."
         }
 
+    used_unit = model_unit.strip().lower()
+    if used_unit not in ("mm", "cm", "m", "ft", "in"):
+        used_unit = "mm"
+    model_unit = record_adjustment("model_unit", model_unit, used_unit, "Canonical unit; unknown units use millimetres")
+
     # Step 1: Extract geometry in Python. The CV pipeline (PyMuPDF + OpenCV) is
     # CPU-bound and can run for many seconds - run it off the event loop so the
     # MCP server (ping, concurrent tool calls) stays responsive.
@@ -3186,7 +3350,7 @@ async def trace_pdf(
     }
 
 
-@mcp.tool(name="clear_trace_layers", annotations=DE)
+@_tool(name="clear_trace_layers", annotations=DE)
 async def clear_trace_layers(layer_prefix: str = "Traced") -> dict:
     """Delete all objects and layers created by a previous trace_pdf call.
 
@@ -3196,7 +3360,7 @@ async def clear_trace_layers(layer_prefix: str = "Traced") -> dict:
     return await _exec_simple("clear_trace_layers", {"layer_prefix": layer_prefix})
 
 
-@mcp.tool(name="get_trace_layers", annotations=RO)
+@_tool(name="get_trace_layers", annotations=RO)
 async def get_trace_layers(layer_prefix: str = "Traced") -> dict:
     """List all trace layers and their object counts.
 
@@ -3210,7 +3374,7 @@ async def get_trace_layers(layer_prefix: str = "Traced") -> dict:
 # DESIGN MEMORY TOOLS
 # =============================================================================
 
-@mcp.tool(name="set_design_brief", annotations=WR)
+@_tool(name="set_design_brief", annotations=WR)
 async def set_design_brief(brief: str) -> dict:
     """Store the project design brief inside the Rhino file (.3dm UserData).
 
@@ -3221,13 +3385,13 @@ async def set_design_brief(brief: str) -> dict:
     return await _exec_simple("set_design_brief", {"brief": brief})
 
 
-@mcp.tool(name="get_design_brief", annotations=RO)
+@_tool(name="get_design_brief", annotations=RO)
 async def get_design_brief() -> dict:
     """Retrieve the project design brief and global design rules stored in the Rhino file."""
     return await _exec_simple("get_design_brief", {})
 
 
-@mcp.tool(name="tag_object", annotations=WR)
+@_tool(name="tag_object", annotations=WR)
 async def tag_object(ids: list[str], tags: dict) -> dict:
     """Write metadata tags to one or more Rhino objects (stored in UserDictionary, persists in .3dm).
 
@@ -3240,7 +3404,7 @@ async def tag_object(ids: list[str], tags: dict) -> dict:
     return await _exec_simple("tag_object", {"ids": ids, "tags": tags})
 
 
-@mcp.tool(name="get_provenance", annotations=RO)
+@_tool(name="get_provenance", annotations=RO)
 async def get_provenance(id: str) -> dict:
     """Get the full creation context (provenance) for a Rhino object.
 
@@ -3251,7 +3415,7 @@ async def get_provenance(id: str) -> dict:
     return await _exec_simple("get_provenance", {"id": id})
 
 
-@mcp.tool(name="search_memory", annotations=RO)
+@_tool(name="search_memory", annotations=RO)
 async def search_memory(query: str) -> dict:
     """Search the design memory for objects, rules, groups, and sessions matching a keyword.
 
@@ -3262,7 +3426,7 @@ async def search_memory(query: str) -> dict:
     return await _exec_simple("search_memory", {"query": query})
 
 
-@mcp.tool(name="get_related_objects", annotations=RO)
+@_tool(name="get_related_objects", annotations=RO)
 async def get_related_objects(id: str, relation: str = "") -> dict:
     """Get objects related to a given object via stored ai_relations tags.
 
@@ -3272,7 +3436,7 @@ async def get_related_objects(id: str, relation: str = "") -> dict:
     return await _exec_simple("get_related_objects", {"id": id, "relation": relation})
 
 
-@mcp.tool(name="name_group", annotations=WR)
+@_tool(name="name_group", annotations=WR)
 async def name_group(name: str, ids: list[str]) -> dict:
     """Create or update a named group of objects stored in the Rhino file.
 
@@ -3282,19 +3446,19 @@ async def name_group(name: str, ids: list[str]) -> dict:
     return await _exec_simple("name_group", {"name": name, "ids": ids})
 
 
-@mcp.tool(name="get_group", annotations=RO)
+@_tool(name="get_group", annotations=RO)
 async def get_group(name: str) -> dict:
     """Get the object IDs belonging to a named group stored in the Rhino file."""
     return await _exec_simple("get_group", {"name": name})
 
 
-@mcp.tool(name="get_all_groups", annotations=RO)
+@_tool(name="get_all_groups", annotations=RO)
 async def get_all_groups() -> dict:
     """List all named groups and their member object IDs stored in the Rhino file."""
     return await _exec_simple("get_all_groups", {})
 
 
-@mcp.tool(name="add_design_rule", annotations=WR)
+@_tool(name="add_design_rule", annotations=WR)
 async def add_design_rule(rule: str) -> dict:
     """Add a global design rule to the project memory (persists in .3dm file).
 
@@ -3307,7 +3471,7 @@ async def add_design_rule(rule: str) -> dict:
     return await _exec_simple("add_design_rule", {"rule": rule})
 
 
-@mcp.tool(name="log_session", annotations=WR)
+@_tool(name="log_session", annotations=WR)
 async def log_session(summary: str) -> dict:
     """Log a summary of the current AI session to the project memory (persists in .3dm).
 
@@ -3321,7 +3485,7 @@ async def log_session(summary: str) -> dict:
 # INCREMENTAL SCENE SYNC TOOLS
 # =============================================================================
 
-@mcp.tool(name="get_scene_diff", annotations=RO)
+@_tool(name="get_scene_diff", annotations=RO)
 async def get_scene_diff(from_version: int) -> dict:
     """Get what changed in the Rhino scene since a specific version number.
 
@@ -3335,7 +3499,7 @@ async def get_scene_diff(from_version: int) -> dict:
     return await _exec_simple("get_scene_diff", {"from_version": from_version})
 
 
-@mcp.tool(name="get_change_log", annotations=RO)
+@_tool(name="get_change_log", annotations=RO)
 async def get_change_log(limit: int = 50, since_version: int = 0) -> dict:
     """Get the chronological log of recent scene change events.
 
@@ -3348,7 +3512,7 @@ async def get_change_log(limit: int = 50, since_version: int = 0) -> dict:
     })
 
 
-@mcp.tool(name="get_tracker_version", annotations=RO)
+@_tool(name="get_tracker_version", annotations=RO)
 async def get_tracker_version() -> dict:
     """Get the current change tracker version number.
 
@@ -3362,7 +3526,7 @@ async def get_tracker_version() -> dict:
 # SEMANTIC SCENE INTELLIGENCE TOOLS
 # =============================================================================
 
-@mcp.tool(name="analyze_architecture", annotations=RO)
+@_tool(name="analyze_architecture", annotations=RO)
 async def analyze_architecture() -> dict:
     """Run a full semantic analysis of the Rhino scene.
 
@@ -3380,7 +3544,7 @@ async def analyze_architecture() -> dict:
     return await _exec_simple("analyze_architecture", {})
 
 
-@mcp.tool(name="get_building_systems", annotations=RO)
+@_tool(name="get_building_systems", annotations=RO)
 async def get_building_systems(system: str = "all") -> dict:
     """Get objects grouped by architectural building system.
 
@@ -3397,7 +3561,7 @@ async def get_building_systems(system: str = "all") -> dict:
     return await _exec_simple("get_building_systems", {"system": system})
 
 
-@mcp.tool(name="get_level_summary", annotations=RO)
+@_tool(name="get_level_summary", annotations=RO)
 async def get_level_summary(level: int = -1) -> dict:
     """Get a summary of one or all detected floor levels in the model.
 
@@ -3409,7 +3573,7 @@ async def get_level_summary(level: int = -1) -> dict:
     return await _exec_simple("get_level_summary", params)
 
 
-@mcp.tool(name="detect_design_patterns", annotations=RO)
+@_tool(name="detect_design_patterns", annotations=RO)
 async def detect_design_patterns() -> dict:
     """Detect repeating design patterns in the Rhino model.
 
@@ -3424,7 +3588,7 @@ async def detect_design_patterns() -> dict:
     return await _exec_simple("detect_design_patterns", {})
 
 
-@mcp.tool(name="find_unassigned_geometry", annotations=RO)
+@_tool(name="find_unassigned_geometry", annotations=RO)
 async def find_unassigned_geometry(min_volume: float = 0.0) -> dict:
     """Find geometry that couldn't be classified into any architectural system.
 
@@ -3441,7 +3605,7 @@ async def find_unassigned_geometry(min_volume: float = 0.0) -> dict:
 # SMART BATCHING -- PREVIEW
 # =============================================================================
 
-@mcp.tool(name="batch_preview", annotations=RO)
+@_tool(name="batch_preview", annotations=RO)
 async def batch_preview(commands: list[dict]) -> dict:
     """Validate a batch plan without executing any commands (dry run, zero mutations).
 
@@ -3464,7 +3628,7 @@ async def batch_preview(commands: list[dict]) -> dict:
 # v4.7.4: TIER 1 — ACCURACY & SPEED BOOSTERS
 # =============================================================================
 
-@mcp.tool(name="set_state", annotations=WR)
+@_tool(name="set_state", annotations=WR)
 async def set_state(key: str, value: Any = None) -> dict:
     """Store a value in the session scratchpad for later retrieval.
 
@@ -3483,7 +3647,7 @@ async def set_state(key: str, value: Any = None) -> dict:
     return await _exec_simple("set_state", {"key": key, "value": value})
 
 
-@mcp.tool(name="get_state", annotations=RO)
+@_tool(name="get_state", annotations=RO)
 async def get_state(key: str = "") -> dict:
     """Retrieve a value from the session scratchpad.
 
@@ -3496,7 +3660,7 @@ async def get_state(key: str = "") -> dict:
     return await _exec_simple("get_state", params)
 
 
-@mcp.tool(name="clear_state", annotations=WR)
+@_tool(name="clear_state", annotations=WR)
 async def clear_state(key: str = "") -> dict:
     """Remove one or all keys from the session scratchpad.
 
@@ -3520,7 +3684,7 @@ class SetPbrMaterialInput(BaseModel):
     uv_repeat: float = Field(default=1.0, description="UV repeat factor for texture tiling. Use compute_uv_repeat() result for physically accurate sizing.")
 
 
-@mcp.tool(name="set_pbr_material", annotations=WR)
+@_tool(name="set_pbr_material", annotations=WR)
 async def set_pbr_material(params: SetPbrMaterialInput) -> dict:
     """Create a PBR material and assign it to a layer in one call.
 
@@ -3555,7 +3719,7 @@ class RevolveProfileInput(BaseModel):
     curve_degree: int = Field(default=3, description="Profile curve degree: 1=polyline, 3=smooth cubic")
 
 
-@mcp.tool(name="revolve_profile", annotations=WR)
+@_tool(name="revolve_profile", annotations=WR)
 async def revolve_profile(params: RevolveProfileInput) -> dict:
     """Revolve a 2D profile around an axis to create a solid of revolution.
 
@@ -3571,6 +3735,18 @@ async def revolve_profile(params: RevolveProfileInput) -> dict:
             axis_start=[0,0,0], axis_end=[0,0,8500],
             layer="Dome")
     """
+    problems = V.vector(params.axis_start, "axis_start") + V.vector(params.axis_end, "axis_end")
+    if params.axis_start == params.axis_end:
+        problems.append(V.problem("axis_end", "zero-length axis", "Supply distinct axis_start and axis_end."))
+    if len(params.points) < 2:
+        problems.append(V.problem("points", "too few profile points", "Supply at least two profile points."))
+    for i, point in enumerate(params.points):
+        problems += V.vector(point, f"points[{i}]")
+    problems += V.positive(params.model_dump(), ("angle_degrees", "curve_degree"))
+    if params.angle_degrees > 360:
+        problems.append(V.problem("angle_degrees", "exceeds full revolution", "Use an angle in (0, 360]."))
+    if problems:
+        return V.invalid_arguments(problems)
     return await _exec_simple("revolve_profile", params.model_dump(exclude_none=True))
 
 
@@ -3581,7 +3757,7 @@ class LayerEntry(BaseModel):
     material: Optional[dict] = Field(default=None, description="PBR material dict: {base_color, roughness, metallic, opacity}")
 
 
-@mcp.tool(name="create_layer_tree", annotations=WR)
+@_tool(name="create_layer_tree", annotations=WR)
 async def create_layer_tree(layers: list[dict]) -> dict:
     """Create an entire layer hierarchy in one call.
 
@@ -3601,10 +3777,20 @@ async def create_layer_tree(layers: list[dict]) -> dict:
 
     Replaces 30+ individual create_layer calls at project startup.
     """
+    problems = []
+    if not layers:
+        problems.append(V.problem("layers", "empty hierarchy", "Supply at least one layer entry."))
+    for i, entry in enumerate(layers):
+        path = entry.get("path")
+        if not isinstance(path, str) or any(not part.strip() for part in path.split("::")):
+            problems.append(V.problem(f"layers[{i}].path", "empty layer path/component", "Supply a nonempty Parent::Child path."))
+        problems += V.color(entry.get("color"), f"layers[{i}].color")
+    if problems:
+        return V.invalid_arguments(problems)
     return await _exec_simple("create_layer_tree", {"layers": layers})
 
 
-@mcp.tool(name="thumbnail", annotations=RO)
+@_tool(name="thumbnail", annotations=RO)
 async def thumbnail(
     width: int = 480,
     height: int = 360,
@@ -3628,7 +3814,7 @@ async def thumbnail(
     return result if as_json else _as_mcp_image(result, key="image_base64", default_format="jpeg")
 
 
-@mcp.tool(name="thumbnail_json", annotations=RO)
+@_tool(name="thumbnail_json", annotations=RO)
 async def thumbnail_json(
     width: int = 480,
     height: int = 360,
@@ -3646,7 +3832,7 @@ async def thumbnail_json(
 # v4.7.4: TIER 2 — WORKFLOW FEATURES
 # =============================================================================
 
-@mcp.tool(name="export_objects", annotations=WI)
+@_tool(name="export_objects", annotations=WI)
 async def export_objects(
     format: str = "stl",
     path: str = "",
@@ -3666,7 +3852,7 @@ async def export_objects(
     return await _exec_simple("export_objects", params)
 
 
-@mcp.tool(name="save_checkpoint", annotations=WR)
+@_tool(name="save_checkpoint", annotations=WR)
 async def save_checkpoint(name: str) -> dict:
     """Save the current model state as a named checkpoint.
 
@@ -3679,7 +3865,7 @@ async def save_checkpoint(name: str) -> dict:
     return await _exec_simple("save_checkpoint", {"name": name})
 
 
-@mcp.tool(name="restore_checkpoint", annotations=WR)
+@_tool(name="restore_checkpoint", annotations=WR)
 async def restore_checkpoint(
     name: str,
     confirm: bool = False,
@@ -3709,7 +3895,7 @@ async def restore_checkpoint(
     return result
 
 
-@mcp.tool(name="list_checkpoints", annotations=RO)
+@_tool(name="list_checkpoints", annotations=RO)
 async def list_checkpoints() -> dict:
     """List all saved design checkpoints with size and timestamp."""
     return await _exec_simple("list_checkpoints", {})
@@ -3752,7 +3938,7 @@ class SelfTestInput(BaseModel):
     cleanup: bool = Field(True, description="Delete the _selftest layer afterwards.")
 
 
-@mcp.tool(name="run_selftest", annotations=WR)
+@_tool(name="run_selftest", annotations=WR)
 async def run_selftest(params: Optional[SelfTestInput] = None) -> dict:
     """End-to-end health check: build ~10 objects, assert them, capture, and time it.
 
@@ -3813,7 +3999,7 @@ async def run_selftest(params: Optional[SelfTestInput] = None) -> dict:
     }
 
 
-@mcp.tool(name="get_operation_result", annotations=RO)
+@_tool(name="get_operation_result", annotations=RO)
 async def get_operation_result(params: OperationIdInput) -> dict:
     """Fetch the result of a call that timed out client-side but kept running in Rhino.
 
@@ -3826,13 +4012,13 @@ async def get_operation_result(params: OperationIdInput) -> dict:
     return await _exec_simple("get_operation_result", params.model_dump())
 
 
-@mcp.tool(name="list_operations", annotations=RO)
+@_tool(name="list_operations", annotations=RO)
 async def list_operations(params: Optional[Empty] = None) -> dict:
     """List operations still executing in Rhino (request_ids). Useful after a timeout."""
     return await _exec_simple("list_operations", {})
 
 
-@mcp.tool(name="cancel_operation", annotations=WI)
+@_tool(name="cancel_operation", annotations=WI)
 async def cancel_operation() -> dict:
     """Cancel the most recent long-running mutating operation in Rhino.
 
@@ -3854,7 +4040,7 @@ async def cancel_operation() -> dict:
     return result
 
 
-@mcp.tool(name="delete_checkpoint", annotations=DE)
+@_tool(name="delete_checkpoint", annotations=DE)
 async def delete_checkpoint(name: str) -> dict:
     """Delete a saved design checkpoint (registry entry + .3dm file).
 
@@ -3864,7 +4050,7 @@ async def delete_checkpoint(name: str) -> dict:
     return await _exec_simple("delete_checkpoint", {"name": name})
 
 
-@mcp.tool(name="get_recovery_log", annotations=RO)
+@_tool(name="get_recovery_log", annotations=RO)
 async def get_recovery_log(limit: int = 50) -> dict:
     """Read the write-ahead log of mutating commands (crash recovery).
 
@@ -3889,7 +4075,7 @@ async def get_recovery_log(limit: int = 50) -> dict:
 #   full     everything, including *_json twins and McNeel-compat aliases
 
 _LEAN_TOOLS: frozenset[str] = frozenset({
-    "ping", "query_scene", "create_object", "transform_objects", "modify_object",
+    "ping", "get_context", "query_scene", "create_object", "transform_objects", "modify_object",
     "delete_objects", "batch", "execute_script", "capture_viewport", "set_view",
     "set_display_mode", "set_camera", "undo", "create_layer",
     "batch_layer_visibility", "select_objects", "measure_object", "report_areas",

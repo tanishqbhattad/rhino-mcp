@@ -80,7 +80,7 @@ namespace RhinoAIBridge
                 double threshold = p["confidence_threshold"]?.ToObject<double>() ?? 0.65;
                 double z         = p["z_elevation"]?.ToObject<double>() ?? 0.0;
                 string source    = p["source_file"]?.ToString() ?? string.Empty;
-                int    page      = p["page_number"]?.ToObject<int>() ?? 0;
+                int    page      = AdjustmentCollector.IntParam(p, "page_number", 0);
 
                 // Human-readable source label returned in the response
                 string sourceLabel = string.IsNullOrEmpty(source)
@@ -437,7 +437,7 @@ namespace RhinoAIBridge
                 double angleDeg = el["angle_deg"]?.ToObject<double>() ?? 0.0;
 
                 if (string.IsNullOrEmpty(content)) return false;
-                if (height <= 0) height = 1.0;
+                if (height <= 0) height = AdjustmentCollector.Supplied(el, "height", 1.0, "Replaced non-positive text height with default");
 
                 // Build insertion plane: WorldXY origin translated to (x, y, z),
                 // then rotated by angle_deg around the Z axis.
@@ -457,7 +457,7 @@ namespace RhinoAIBridge
                 // TextEntity.Create(text, plane, dimStyle, wrapped, rectWidth, rotationRadians)
                 TextEntity te = TextEntity.Create(content, plane, dimStyle, false, 0.0, 0.0);
                 if (te == null) return false;
-                te.TextHeight = Math.Max(0.1, height);
+                te.TextHeight = AdjustmentCollector.Supplied(el, "height", Math.Max(0.1, height), "Minimum text height is 0.1 model units");
 
                 doc.Objects.AddText(te, MakeAttrs(layerIdx));
                 return true;
