@@ -109,7 +109,7 @@ print('129 wrapped')
     assert "129 wrapped" in proc.stdout
 
 
-@pytest.mark.parametrize("profile,count", [("lean", 22), ("standard", 77), ("full", 129)])
+@pytest.mark.parametrize("profile,count", [("lean", 22), ("standard", 71), ("full", 129)])
 def test_profile_counts_and_context(profile, count):
     proc = subprocess.run([sys.executable, "-c", "import rhino_architect.server as S; "
                            "print(S._exposed_tool_count()); assert 'get_context' in S.mcp._tool_manager._tools"],

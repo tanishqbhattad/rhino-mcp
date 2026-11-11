@@ -876,33 +876,27 @@ class QuerySceneInput(BaseModel):
     filter: dict[str, Any] = Field(default_factory=dict)
     detail: str = "summary"  # ids | summary | full
     limit: int = Field(default=80, ge=1, le=500)
+    # format: 'rows' (objects as dicts) or 'columnar' (parallel arrays: ids/names/layers/types/bboxes - 40-60% fewer tokens on large listings).
     format: str = Field(
         default="rows",
-        description="'rows' (objects as dicts) or 'columnar' (parallel arrays: ids/names/layers/types/bboxes - 40-60% fewer tokens on large listings).",
+        description='rows: dicts; columnar: parallel ids/names/layers/types/bboxes.',
     )
 
 
 class CreateObjectInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    # type: What to create. Architectural: wall, slab/floor, column, opening/window/door, roof, massing/building_mass, core. Primitives: point, line, polyline, circle, arc, ellipse, curve, box, sphere, cone, cylinder, surface.
     type: str = Field(
         default="box",
         description=(
-            "What to create. Architectural: wall, slab/floor, column, opening/window/door, roof, "
-            "massing/building_mass, core. Primitives: point, line, polyline, circle, arc, ellipse, "
-            "curve, box, sphere, cone, cylinder, surface."
+            'wall, slab/floor, column, opening/window/door, roof, massing/building_mass, core; point, line, polyline, circle, arc, ellipse, curve, box, sphere, cone, cylinder, surface.'
         ),
     )
+    # params: Type-specific parameters. ALL EXAMPLES BELOW ARE IN MILLIMETRES - values are raw model units, never auto-converted. Check ping.unit_system first and scale accordingly (a metres document wants 6.0, not 6000). Examples: box {origin:[0,0,0], size_x:6000, size_y:6000, size_z:3000}; wall {start_point:[0,0,0], end_point:[6000,0,0], height:3000, thickness:200}; massing {footprint:[[0,0,0],[30000,0,0],[30000,18000,0],[0,18000,0]], levels:4, level_height:3600} or level_heights:[4200,3600,3600,3600] for variable floors (total = massing height); core {boundary:[[9000,6000,0],[15000,6000,0],[15000,12000,0],[9000,12000,0]], height:14400}.
     params: dict[str, Any] = Field(
         default_factory=dict,
         description=(
-            "Type-specific parameters. ALL EXAMPLES BELOW ARE IN MILLIMETRES - values are raw "
-            "model units, never auto-converted. Check ping.unit_system first and scale "
-            "accordingly (a metres document wants 6.0, not 6000). Examples: "
-            "box {origin:[0,0,0], size_x:6000, size_y:6000, size_z:3000}; "
-            "wall {start_point:[0,0,0], end_point:[6000,0,0], height:3000, thickness:200}; "
-            "massing {footprint:[[0,0,0],[30000,0,0],[30000,18000,0],[0,18000,0]], levels:4, level_height:3600} "
-            "or level_heights:[4200,3600,3600,3600] for variable floors (total = massing height); "
-            "core {boundary:[[9000,6000,0],[15000,6000,0],[15000,12000,0],[9000,12000,0]], height:14400}."
+            'box:{origin,size_x,size_y,size_z}; wall:{start_point,end_point,height,thickness}; massing:{footprint,levels,level_height} or level_heights (sum=height); core:{boundary,height}. Points: [x,y,z].'
         ),
     )
     layer: Optional[str] = None
@@ -917,11 +911,11 @@ class CreateObjectInput(BaseModel):
 class TransformObjectsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     object_ids: list[str] = Field(..., min_length=1)
+    # operations: Optional sequence. Each op has type move/rotate/scale/mirror/array/align_to_grid. Example: [{type:'move', translation:[3000,0,0]}, {type:'array', count_x:4, spacing_x:8000}].
     operations: list[dict[str, Any]] = Field(
         default_factory=list,
         description=(
-            "Optional sequence. Each op has type move/rotate/scale/mirror/array/align_to_grid. "
-            "Example: [{type:'move', translation:[3000,0,0]}, {type:'array', count_x:4, spacing_x:8000}]."
+            '{type,...}: move/rotate/scale/mirror/array/align_to_grid; keys match shorthand.'
         ),
     )
     copy_objects: bool = Field(False, alias="copy")
@@ -954,51 +948,42 @@ class ModifyObjectInput(BaseModel):
 
 
 class BatchSubCommand(BaseModel):
-    """One sub-command inside a batch. The plugin routes on `type`; `params` is passed verbatim.
-
-    `type` must be one of the plugin command names - same names as the MCP tools
-    (create_object, derive_floors_from_mass, create_core, transform_objects, modify_object,
-    delete_objects, query_scene, setup_arch_layers, batch_layer_visibility, execute_script,
-    undo, ...) plus any legacy commands listed in rhino://capabilities.
-
-    `params` is the argument dict exactly as you'd pass to the corresponding standalone tool,
-    EXCEPT that any string value may start with a `$N` reference to resolve to a prior result:
-        "$1"                -> whole result dict of op 1
-        "$1.object_ids[0]"  -> first GUID from op 1
-        "$2.mass_id"        -> mass_id field from op 2
-        "$3.bounding_box.min" -> nested path
-    """
+    # One sub-command inside a batch. The plugin routes on `type`; `params` is passed verbatim.
+    #
+    # `type` must be one of the plugin command names - same names as the MCP tools
+    # (create_object, derive_floors_from_mass, create_core, transform_objects, modify_object,
+    # delete_objects, query_scene, setup_arch_layers, batch_layer_visibility, execute_script,
+    # undo, ...) plus any legacy commands listed in rhino://capabilities.
+    #
+    # `params` is the argument dict exactly as you'd pass to the corresponding standalone tool,
+    # EXCEPT that any string value may start with a `$N` reference to resolve to a prior result:
+    #     "$1"                -> whole result dict of op 1
+    #     "$1.object_ids[0]"  -> first GUID from op 1
+    #     "$2.mass_id"        -> mass_id field from op 2
+    #     "$3.bounding_box.min" -> nested path
     model_config = ConfigDict(extra="forbid")
+    # type: Plugin command name. Same names as the MCP tools: create_object, derive_floors_from_mass, create_core, transform_objects, modify_object, delete_objects, query_scene, report_areas, place_openings_on_facade, align_to_grid, setup_arch_layers, batch_layer_visibility, create_layer, capture_viewport, set_view, set_display_mode, select_objects, get_cross_section, boolean_operation, execute_script, undo. Legacy commands also accepted.
     type: str = Field(
         ...,
         description=(
-            "Plugin command name. Same names as the MCP tools: create_object, "
-            "derive_floors_from_mass, create_core, transform_objects, modify_object, "
-            "delete_objects, query_scene, report_areas, place_openings_on_facade, "
-            "align_to_grid, setup_arch_layers, batch_layer_visibility, create_layer, "
-            "capture_viewport, set_view, set_display_mode, select_objects, get_cross_section, "
-            "boolean_operation, execute_script, undo. Legacy commands also accepted."
+            'Command, including hidden/legacy: rhino://capabilities.'
         ),
     )
+    # params: Arguments for the command - same shape as calling the tool standalone. Any string value may be a $N reference to a prior op's result, e.g. '$1.object_ids[0]' or '$2.mass_id'.
     params: dict[str, Any] = Field(
         default_factory=dict,
         description=(
-            "Arguments for the command - same shape as calling the tool standalone. "
-            "Any string value may be a $N reference to a prior op's result, e.g. "
-            "'$1.object_ids[0]' or '$2.mass_id'."
+            'Unwrapped arguments; strings accept $N.path[i] for prior results (N is 1-based).'
         ),
     )
 
 
 class BatchCommandInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    # commands: Ordered list of sub-commands. Each has a `type` (the plugin command name) and a `params` dict. Reference earlier results with $N paths in param values.
     commands: list[BatchSubCommand] = Field(
         ...,
         min_length=1,
-        description=(
-            "Ordered list of sub-commands. Each has a `type` (the plugin command name) "
-            "and a `params` dict. Reference earlier results with $N paths in param values."
-        ),
     )
     atomic: bool = True
     stop_on_error: Optional[bool] = None
@@ -1049,10 +1034,14 @@ class AlignGridInput(BaseModel):
 
 class ReportAreasInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    scope: Any = Field(None, description="Restrict to a selector ('by_layer:Building', 'by_name:slab', GUIDs). Default: whole document.")
-    mode: str = Field("fast", description="'fast' (default) integrates volume only for closed solids; 'exact' integrates every Brep. On a large model exact can take minutes - raise timeout_seconds with it.")
-    max_volume_computations: Optional[int] = Field(None, ge=1, description="Cap on volume integrations in fast mode (default 1500).")
-    timeout_seconds: Optional[int] = Field(None, ge=5, le=600, description="Override the execution budget for this call.")
+    # scope: Restrict to a selector ('by_layer:Building', 'by_name:slab', GUIDs). Default: whole document.
+    scope: Any = Field(None, description='Selector/GUIDs; null means whole document.')
+    # mode: 'fast' (default) integrates volume only for closed solids; 'exact' integrates every Brep. On a large model exact can take minutes - raise timeout_seconds with it.
+    mode: str = Field("fast", description='fast: volume only for closed solids; exact: every Brep (may take minutes; raise timeout).')
+    # max_volume_computations: Cap on volume integrations in fast mode (default 1500).
+    max_volume_computations: Optional[int] = Field(None, ge=1, description='Fast-mode integration cap; null uses 1500.')
+    # timeout_seconds: Override the execution budget for this call.
+    timeout_seconds: Optional[int] = Field(None, ge=5, le=600)
     by: str = "layer"  # layer | level | name
     level_height: float = Field(default=3000, gt=0)
 
@@ -1103,84 +1092,99 @@ class CheckIntInput(BaseModel):
 class ValidateInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     object_ids: list[str] = Field(default_factory=list)
-    layer: Optional[str] = Field(None, description="Validate only this layer.")
-    name_pattern: Optional[str] = Field(None, description="Validate only objects whose name matches (trailing * allowed).")
-    since_version: Optional[int] = Field(None, description="Validate only objects added/modified since this tracker version (from get_tracker_version). The usual case: check what you just built.")
-    expect_shells: bool = Field(False, description="True when open geometry is intentional (single-surface roofs, vault webs, glazing). Open breps are then reported separately instead of as issues.")
-    max_checks: int = Field(500, ge=1, le=20000, description="Cap on objects inspected per call.")
+    # layer: Validate only this layer.
+    layer: Optional[str] = Field(None)
+    # name_pattern: Validate only objects whose name matches (trailing * allowed).
+    name_pattern: Optional[str] = Field(None, description='Name filter; trailing * allowed.')
+    # since_version: Validate only objects added/modified since this tracker version (from get_tracker_version). The usual case: check what you just built.
+    since_version: Optional[int] = Field(None, description='Only objects added/modified since tracker version.')
+    # expect_shells: True when open geometry is intentional (single-surface roofs, vault webs, glazing). Open breps are then reported separately instead of as issues.
+    expect_shells: bool = Field(False, description='Report intentional open Breps separately from issues.')
+    # max_checks: Cap on objects inspected per call.
+    max_checks: int = Field(500, ge=1, le=20000)
 
 
 class AssertGeometryInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    # assertions: Post-conditions to check. Each is {kind, selector, ...}. Kinds:
+    #   bbox      - {selector, z_max/z_min/x_max/x_min/y_max/y_min, tol} union bbox of the selection
+    #   envelope  - {selector, box:[[minx,miny,minz],[maxx,maxy,maxz]], tol} everything must fit inside
+    #   count     - {selector, expect} or {selector, min, max}
+    #   count_delta - {since_version, expect} added minus deleted since that tracker version
+    #   watertight- {selector} every match must be a closed valid solid
+    #   supported - {selector, max_gap} nothing may float
+    # Selectors: 'all', 'by_layer:Name', 'by_name:Prefix', 'last_created', 'selected', or GUIDs.
     assertions: list[dict[str, Any]] = Field(
         ...,
         min_length=1,
         description=(
-            "Post-conditions to check. Each is {kind, selector, ...}. Kinds:\n"
-            "  bbox      - {selector, z_max/z_min/x_max/x_min/y_max/y_min, tol} union bbox of the selection\n"
-            "  envelope  - {selector, box:[[minx,miny,minz],[maxx,maxy,maxz]], tol} everything must fit inside\n"
-            "  count     - {selector, expect} or {selector, min, max}\n"
-            "  count_delta - {since_version, expect} added minus deleted since that tracker version\n"
-            "  watertight- {selector} every match must be a closed valid solid\n"
-            "  supported - {selector, max_gap} nothing may float\n"
-            "Selectors: 'all', 'by_layer:Name', 'by_name:Prefix', 'last_created', 'selected', or GUIDs."
+            'Each {kind,selector,...}. bbox:{x_min/x_max/y_min/y_max/z_min/z_max,tol}; envelope:{box:[[minx,miny,minz],[maxx,maxy,maxz]],tol}; count:{expect} or {min,max}; count_delta:{since_version,expect} (added-deleted); watertight:{}; supported:{max_gap}. Selectors: all/by_layer:Name/by_name:Prefix/last_created/selected/GUIDs. Distances use model units.'
         ),
     )
 
 
 class AssertDimensionsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    # targets: Dimensions to check, each {label, selector, measure, target, tol}. measure: length_x | width_y | height | top_z | base_z | span | clear_between (clear_between takes axis='x'|'y' and reports the smallest gap between objects). Omit `target` to just measure. Example: [{'label':'nave width','selector':'by_layer:Nave::Piers','measure':'clear_between','axis':'x','target':12500,'tol':50}]
     targets: list[dict[str, Any]] = Field(
         ...,
         min_length=1,
         description=(
-            "Dimensions to check, each {label, selector, measure, target, tol}. "
-            "measure: length_x | width_y | height | top_z | base_z | span | clear_between "
-            "(clear_between takes axis='x'|'y' and reports the smallest gap between objects). "
-            "Omit `target` to just measure. Example: "
-            "[{'label':'nave width','selector':'by_layer:Nave::Piers','measure':'clear_between',"
-            "'axis':'x','target':12500,'tol':50}]"
+            'Each {label,selector,measure,target?,tol}; measure: length_x/width_y/height/top_z/base_z/span/clear_between. clear_between requires axis x/y and returns smallest inter-object gap. Omit target to measure only. Model units.'
         ),
     )
 
 
 class CaptureElevationsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    # views: Any of n/s/e/w, plan, hero.
     views: list[str] = Field(default_factory=lambda: ["n", "s", "e", "w", "plan", "hero"],
-                             description="Any of n/s/e/w, plan, hero.")
-    fit: Any = Field("all", description="What to frame - selector or {selector, margin}.")
+                             description='n/s/e/w/plan/hero.')
+    # fit: What to frame - selector or {selector, margin}.
+    fit: Any = Field("all", description='Selector or {selector,margin}.')
+    # exclude_layers: Layers excluded from the FIT (not hidden). Use for a site slab that would otherwise dominate every view.
     exclude_layers: list[str] = Field(default_factory=list,
-                                      description="Layers excluded from the FIT (not hidden). Use for a site slab that would otherwise dominate every view.")
+                                      description='Exclude from fit, without hiding.')
     width: int = 1200
     height: int = 800
     display_mode: Optional[str] = None
     margin: float = Field(0.05, ge=0.0, le=0.5)
-    max_bytes: Optional[int] = Field(None, description="Per-image byte cap. Lower it when requesting many views.")
+    # max_bytes: Per-image byte cap. Lower it when requesting many views.
+    max_bytes: Optional[int] = Field(None, description='Per-image byte cap.')
 
 
 class FindUnsupportedInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    selector: list[str] = Field(default_factory=lambda: ["all"], description="Scope: 'all', 'by_layer:Name', 'by_name:Prefix', 'last_created', or GUIDs.")
-    max_gap: Optional[float] = Field(None, description="Largest acceptable gap under an object, in model units. Default ~10x document tolerance.")
+    # selector: Scope: 'all', 'by_layer:Name', 'by_name:Prefix', 'last_created', or GUIDs.
+    selector: list[str] = Field(default_factory=lambda: ["all"], description='all/by_layer:Name/by_name:Prefix/last_created/GUIDs.')
+    # max_gap: Largest acceptable gap under an object, in model units. Default ~10x document tolerance.
+    max_gap: Optional[float] = Field(None, description='Model units; null uses ~10x document tolerance.')
 
 
 class SectionPreviewInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    axis: str = Field("x", description="Cut plane normal: 'x', 'y' or 'z'.")
-    station: Optional[float] = Field(None, description="Coordinate along the axis to cut at. Defaults to the scene centre.")
+    # axis: Cut plane normal: 'x', 'y' or 'z'.
+    axis: str = Field("x", description='Plane normal: x/y/z.')
+    # station: Coordinate along the axis to cut at. Defaults to the scene centre.
+    station: Optional[float] = Field(None, description='Axis coordinate in model units; null uses scene center.')
     width: int = 900
     height: int = 700
-    display_mode: Optional[str] = Field(None, description="Display mode for the cut view (e.g. 'Technical', 'Shaded').")
+    # display_mode: Display mode for the cut view (e.g. 'Technical', 'Shaded').
+    display_mode: Optional[str] = Field(None)
     format: str = "auto"
     quality: int = Field(80, ge=1, le=100)
-    as_json: bool = Field(False, description="Return base64 JSON instead of MCP image content.")
+    # as_json: Return base64 JSON instead of MCP image content.
+    as_json: bool = Field(False, description='Base64 JSON instead of image content.')
 
 
 class WriteModuleInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: str = Field(..., description="Module name without .py (letters, digits, underscore). Import it as `import <name>`.")
-    source: str = Field(..., description="Full Python source. IronPython 2 syntax if you will use it from execute_script.")
-    overwrite: bool = Field(True, description="Replace an existing module of the same name.")
+    # name: Module name without .py (letters, digits, underscore). Import it as `import <name>`.
+    name: str = Field(..., description='Without .py; letters/digits/underscore.')
+    # source: Full Python source. IronPython 2 syntax if you will use it from execute_script.
+    source: str = Field(..., description='Python source; IronPython 2 for execute_script.')
+    # overwrite: Replace an existing module of the same name.
+    overwrite: bool = Field(True)
 
 
 class ModuleNameInput(BaseModel):
@@ -1190,39 +1194,60 @@ class ModuleNameInput(BaseModel):
 
 class DetectClashesInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    object_ids: list[str] = Field(default_factory=list, description="Scope to these objects (GUIDs or selectors like 'by_layer:Name'); empty = every solid in the scene.")
-    layer: Optional[str] = Field(default=None, description="Restrict the scope to objects on this layer.")
-    tolerance: Optional[float] = Field(default=None, description="Intersection tolerance in model units; defaults to the document absolute tolerance.")
-    max_checks: int = Field(default=1500, ge=1, le=20000, description="Cap on Brep-Brep narrow-phase tests after the RTree broad phase.")
-    include_touching: bool = Field(default=True, description="Include surface-touching contacts, not just hard solid interpenetrations.")
-    solid_overlap: bool = Field(default=True, description="Classify hard interpenetration vs touch via boolean-intersection volume (a bit slower).")
+    # object_ids: Scope to these objects (GUIDs or selectors like 'by_layer:Name'); empty = every solid in the scene.
+    object_ids: list[str] = Field(default_factory=list, description='GUIDs/selectors; empty=all solids.')
+    # layer: Restrict the scope to objects on this layer.
+    layer: Optional[str] = Field(default=None)
+    # tolerance: Intersection tolerance in model units; defaults to the document absolute tolerance.
+    tolerance: Optional[float] = Field(default=None, description='Model units; null=document tolerance.')
+    # max_checks: Cap on Brep-Brep narrow-phase tests after the RTree broad phase.
+    max_checks: int = Field(default=1500, ge=1, le=20000, description='Brep test cap after bbox filtering.')
+    # include_touching: Include surface-touching contacts, not just hard solid interpenetrations.
+    include_touching: bool = Field(default=True)
+    # solid_overlap: Classify hard interpenetration vs touch via boolean-intersection volume (a bit slower).
+    solid_overlap: bool = Field(default=True, description='Boolean volume: penetration vs touch (slower).')
 
 
 class SemanticSelectInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    type: Optional[str] = Field(default=None, description="Element type: wall, slab, column, core, facade, opening (windows/doors), stair, massing, or 'all'.")
-    level: Optional[int] = Field(default=None, description="Level index to filter to (from analyze_architecture / get_level_summary).")
-    orientation: Optional[str] = Field(default=None, description="Facing direction: N, NE, E, SE, S, SW, W, NW (or words like 'south'). +Y is treated as North.")
-    select: bool = Field(default=True, description="Also select the matching objects in Rhino.")
-    clear_selection: bool = Field(default=True, description="Clear the current selection first (when select=True).")
+    # type: Element type: wall, slab, column, core, facade, opening (windows/doors), stair, massing, or 'all'.
+    type: Optional[str] = Field(default=None, description='wall/slab/column/core/facade/opening (window/door)/stair/massing/all.')
+    # level: Level index to filter to (from analyze_architecture / get_level_summary).
+    level: Optional[int] = Field(default=None)
+    # orientation: Facing direction: N, NE, E, SE, S, SW, W, NW (or words like 'south'). +Y is treated as North.
+    orientation: Optional[str] = Field(default=None, description='N/NE/E/SE/S/SW/W/NW or words; +Y=North.')
+    # select: Also select the matching objects in Rhino.
+    select: bool = Field(default=True)
+    # clear_selection: Clear the current selection first (when select=True).
+    clear_selection: bool = Field(default=True)
 
 
 class DeleteInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    object_ids: list[str] = Field(..., description="GUIDs to delete, or selectors: 'all', 'by_layer:Layer', 'by_name:Pattern', 'selected'.")
-    confirm: bool = Field(False, description="Only set true after a needs_confirmation response, and only if the user really asked to delete this much. Ignored when the user is asked directly.")
+    # object_ids: GUIDs to delete, or selectors: 'all', 'by_layer:Layer', 'by_name:Pattern', 'selected'.
+    object_ids: list[str] = Field(..., description='GUIDs or all/by_layer:Layer/by_name:Pattern/selected.')
+    # confirm: Only set true after a needs_confirmation response, and only if the user really asked to delete this much. Ignored when the user is asked directly.
+    confirm: bool = Field(False, description='Only after needs_confirmation and user-requested deletion; cannot bypass elicitation.')
 
 
 class CameraViewInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    location: Optional[list[float]] = Field(None, description="Temporary camera position [x, y, z].")
-    target: Optional[list[float]] = Field(None, description="Temporary camera target [x, y, z].")
-    direction: Optional[list[float]] = Field(None, description="Camera look direction. Use with target + distance.")
-    distance: Optional[float] = Field(None, description="Distance from target when direction is supplied.")
-    projection: Optional[str] = Field(None, description="'perspective' | 'parallel'. Defaults to current.")
-    lens_length: Optional[float] = Field(None, description="Lens focal length in mm. 50=normal, 24=wide, 135=tele.")
-    box_min: Optional[list[float]] = Field(None, description="Bounding box min [x,y,z] to frame.")
-    box_max: Optional[list[float]] = Field(None, description="Bounding box max [x,y,z] to frame.")
+    # location: Temporary camera position [x, y, z].
+    location: Optional[list[float]] = Field(None)
+    # target: Temporary camera target [x, y, z].
+    target: Optional[list[float]] = Field(None)
+    # direction: Camera look direction. Use with target + distance.
+    direction: Optional[list[float]] = Field(None, description='With target+distance.')
+    # distance: Distance from target when direction is supplied.
+    distance: Optional[float] = Field(None)
+    # projection: 'perspective' | 'parallel'. Defaults to current.
+    projection: Optional[str] = Field(None, description='perspective/parallel; null=current.')
+    # lens_length: Lens focal length in mm. 50=normal, 24=wide, 135=tele.
+    lens_length: Optional[float] = Field(None)
+    # box_min: Bounding box min [x,y,z] to frame.
+    box_min: Optional[list[float]] = Field(None)
+    # box_max: Bounding box max [x,y,z] to frame.
+    box_max: Optional[list[float]] = Field(None)
 
 
 class CaptureInput(BaseModel):
@@ -1232,73 +1257,81 @@ class CaptureInput(BaseModel):
     max_bytes: int = 800000
     format: str = "auto"   # "auto" | "png" | "jpeg"
     quality: int = Field(default=80, ge=1, le=100)
-    restore_state: bool = Field(default=True, description="Restore viewport camera and display mode after capture. Default True - the AI can inspect the model from any angle without disrupting the user's current view.")
+    # restore_state: Restore viewport camera and display mode after capture. Default True - the AI can inspect the model from any angle without disrupting the user's current view.
+    restore_state: bool = Field(default=True)
+    # view: Temporarily switch to this named view before capturing (Top, Front, Right, Perspective, etc.). For camera overrides, pass {location:[x,y,z], target:[x,y,z], projection:'parallel|perspective'} or use capture_inspection_view.
     view: Optional[str | CameraViewInput] = Field(
         default=None,
         description=(
-            "Temporarily switch to this named view before capturing "
-            "(Top, Front, Right, Perspective, etc.). For camera overrides, pass "
-            "{location:[x,y,z], target:[x,y,z], projection:'parallel|perspective'} "
-            "or use capture_inspection_view."
+            'View name or temporary camera.'
         ),
     )
-    display_mode: Optional[str] = Field(default=None, description="Temporarily switch to this display mode before capturing (Wireframe, Shaded, Rendered, Arctic, etc.). Restored if restore_state=True.")
-    annotate: bool = Field(default=False, description="Include structured capture annotations: selected labels, bounding boxes, and layer colors.")
-    annotation_scope: str = Field(default="selected", description="'selected' or 'visible'. Visible is capped by max_annotations.")
+    # display_mode: Temporarily switch to this display mode before capturing (Wireframe, Shaded, Rendered, Arctic, etc.). Restored if restore_state=True.
+    display_mode: Optional[str] = Field(default=None)
+    # annotate: Include structured capture annotations: selected labels, bounding boxes, and layer colors.
+    annotate: bool = Field(default=False, description='Labels, bboxes, layer colors.')
+    # annotation_scope: 'selected' or 'visible'. Visible is capped by max_annotations.
+    annotation_scope: str = Field(default="selected", description='selected/visible.')
     max_annotations: int = Field(default=20, ge=0, le=200)
-    as_json: bool = Field(default=False, description="Return the full JSON payload (base64 + metadata) instead of MCP image content. For clients that cannot render image blocks.")
+    # as_json: Return the full JSON payload (base64 + metadata) instead of MCP image content. For clients that cannot render image blocks.
+    as_json: bool = Field(default=False, description='Base64+metadata instead of image.')
+    # fit: Frame a selection to the requested output aspect - use this instead of guessing a camera. Accepts a selector ('all', 'by_layer:Massing', 'by_name:tower', 'selected', or GUIDs), or {selector: ..., margin: 0.04}. width/height define the aspect. Because the camera is derived from the selection's bounding box it is exact and repeatable: the same fit always frames identically. NOTE: it frames the axis-aligned BOUNDING BOX, so a tall tower on a wide flat site leaves visible slack - the box is tight, the geometry inside it is not. Fit a sub-selection (fit='by_name:tower') to fill the frame with what you actually want to see. fit sets distance and frustum only; it does not choose a view DIRECTION - set that with set_camera or view= first, then fit.
     fit: Any = Field(
         default=None,
         description=(
-            "Frame a selection to the requested output aspect - use this instead of guessing a camera. "
-            "Accepts a selector ('all', 'by_layer:Massing', 'by_name:tower', 'selected', or GUIDs), "
-            "or {selector: ..., margin: 0.04}. width/height define the aspect. "
-            "Because the camera is derived from the selection's bounding box it is exact and repeatable: "
-            "the same fit always frames identically. "
-            "NOTE: it frames the axis-aligned BOUNDING BOX, so a tall tower on a wide flat site leaves "
-            "visible slack - the box is tight, the geometry inside it is not. Fit a sub-selection "
-            "(fit='by_name:tower') to fill the frame with what you actually want to see. "
-            "fit sets distance and frustum only; it does not choose a view DIRECTION - set that with "
-            "set_camera or view= first, then fit."
+            'all/by_layer:Name/by_name:Pattern/selected/GUIDs or {selector,margin:0.04}. Axis-aligned bbox fit to output aspect (includes site); set view direction first.'
         ),
     )
-    lens_length: Optional[float] = Field(
-        default=None,
-        description="Camera focal length in mm for this capture (50 normal, 24 wide, 135 tele). Ignored in parallel projection.",
-    )
+    # lens_length: Camera focal length in mm for this capture (50 normal, 24 wide, 135 tele). Ignored in parallel projection.
+    lens_length: Optional[float] = Field(default=None)
 
 
 class InspectionCaptureInput(CaptureInput):
     model_config = ConfigDict(extra="forbid")
-    location: Optional[list[float]] = Field(None, description="Temporary camera position [x, y, z].")
-    target: Optional[list[float]] = Field(None, description="Temporary camera target [x, y, z].")
-    direction: Optional[list[float]] = Field(None, description="Camera look direction. Use with target + distance.")
-    distance: Optional[float] = Field(None, description="Distance from target when direction is supplied.")
-    projection: Optional[str] = Field(None, description="'perspective' | 'parallel'. Defaults to current.")
-    lens_length: Optional[float] = Field(None, description="Lens focal length in mm. 50=normal, 24=wide, 135=tele.")
-    box_min: Optional[list[float]] = Field(None, description="Bounding box min [x,y,z] to frame.")
-    box_max: Optional[list[float]] = Field(None, description="Bounding box max [x,y,z] to frame.")
+    # location: Temporary camera position [x, y, z].
+    location: Optional[list[float]] = Field(None)
+    # target: Temporary camera target [x, y, z].
+    target: Optional[list[float]] = Field(None)
+    # direction: Camera look direction. Use with target + distance.
+    direction: Optional[list[float]] = Field(None, description='Look direction; use with target+distance.')
+    # distance: Distance from target when direction is supplied.
+    distance: Optional[float] = Field(None)
+    # projection: 'perspective' | 'parallel'. Defaults to current.
+    projection: Optional[str] = Field(None, description='perspective/parallel; null keeps current.')
+    # lens_length: Lens focal length in mm. 50=normal, 24=wide, 135=tele.
+    lens_length: Optional[float] = Field(None)
+    # box_min: Bounding box min [x,y,z] to frame.
+    box_min: Optional[list[float]] = Field(None)
+    # box_max: Bounding box max [x,y,z] to frame.
+    box_max: Optional[list[float]] = Field(None)
 
 
 class ReviewCaptureInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    # views: Review views to capture. Options: hero, plan, front, right, left, back, detail.
     views: list[str] = Field(
         default_factory=lambda: ["hero", "plan", "front", "right", "detail"],
-        description="Review views to capture. Options: hero, plan, front, right, left, back, detail.",
+        description='hero/plan/front/right/left/back/detail.',
     )
     width: int = 1100
     height: int = 800
     max_bytes: int = 850000
     format: str = "auto"
     quality: int = Field(default=78, ge=1, le=100)
-    display_mode: Optional[str] = Field(default=None, description="Temporary display mode for all captures.")
+    # display_mode: Temporary display mode for all captures.
+    display_mode: Optional[str] = Field(default=None)
     include_annotations: bool = True
-    annotation_scope: str = Field(default="selected", description="'selected' or 'visible'.")
+    # annotation_scope: 'selected' or 'visible'.
+    annotation_scope: str = Field(default="selected", description='selected/visible.')
     max_annotations: int = Field(default=25, ge=0, le=200)
-    target: Optional[list[float]] = Field(None, description="Optional target point for hero/detail cameras.")
-    distance: Optional[float] = Field(None, description="Optional camera distance for hero view.")
-    box_min: Optional[list[float]] = Field(None, description="Optional bbox min for detail framing.")
-    box_max: Optional[list[float]] = Field(None, description="Optional bbox max for detail framing.")
+    # target: Optional target point for hero/detail cameras.
+    target: Optional[list[float]] = Field(None)
+    # distance: Optional camera distance for hero view.
+    distance: Optional[float] = Field(None)
+    # box_min: Optional bbox min for detail framing.
+    box_min: Optional[list[float]] = Field(None)
+    # box_max: Optional bbox max for detail framing.
+    box_max: Optional[list[float]] = Field(None)
 
 
 class BeforeAfterInput(BaseModel):
@@ -1344,7 +1377,8 @@ class SectionProfileInput(BaseModel):
 class SilhouetteInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     object_ids: Optional[list[str]] = None
-    view: str = Field("front", description="top | front | right | left. Returns cheap SVG/polyline feedback.")
+    # view: top | front | right | left. Returns cheap SVG/polyline feedback.
+    view: str = Field("front", description='top/front/right/left.')
 
 
 class LoftInput(BaseModel):
@@ -1436,42 +1470,46 @@ class BooleanInput(BaseModel):
 
 class ScriptInput(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
-    code: str = Field(..., description="Python code to run inside Rhino. Alias: script.")
+    # code: Python code to run inside Rhino. Alias: script.
+    code: str = Field(..., description='IronPython 2 source; alias: script.')
     undo_name: Optional[str] = None
     default_layer: Optional[str] = None
+    # auto_checkpoint: Legacy switch: False is the same as checkpoint='off'.
     auto_checkpoint: bool = Field(
         default=True,
-        description="Legacy switch: False is the same as checkpoint='off'.",
+        description="Legacy: false means checkpoint='off'.",
     )
+    # checkpoint: Snapshot policy for this call: 'auto' (default - skipped automatically when the scene hasn't changed, throttled on large documents), 'off' (read-only audits, diagnostics, anything that creates nothing), or 'force' (always snapshot, e.g. before a risky boolean). Full .3dm writes are expensive on big models - use 'off' for scripts that only measure or print.
     checkpoint: Optional[str] = Field(
         default=None,
         description=(
-            "Snapshot policy for this call: 'auto' (default - skipped automatically when the "
-            "scene hasn't changed, throttled on large documents), 'off' (read-only audits, "
-            "diagnostics, anything that creates nothing), or 'force' (always snapshot, e.g. "
-            "before a risky boolean). Full .3dm writes are expensive on big models - use 'off' "
-            "for scripts that only measure or print."
+            'auto: skip unchanged scenes, throttle large documents; off: no snapshot (read-only scripts); force: always snapshot. Null uses auto.'
         ),
     )
+    # rollback_on_error: If True, delete live objects created by a script that returns failure.
     rollback_on_error: bool = Field(
         default=False,
-        description="If True, delete live objects created by a script that returns failure.",
+        description='Delete objects created by a failed script.',
     )
+    # timeout_seconds: Override the execution budget (default 180s, max 600). Raise it for large parametric builds.
     timeout_seconds: Optional[int] = Field(
         default=None,
         ge=5,
         le=600,
-        description="Override the execution budget (default 180s, max 600). Raise it for large parametric builds.",
+        description='Seconds; null uses 180.',
     )
 
 
 class Python3Input(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
-    code: str = Field(..., description="CPython 3 code to run in Rhino 8 in-process, or via the rhinocode CLI.")
+    # code: CPython 3 code to run in Rhino 8 in-process, or via the rhinocode CLI.
+    code: str = Field(...)
     engine: Literal["auto", "inprocess", "rhinocode"] = "auto"
     timeout_seconds: int = Field(default=45, ge=1, le=300)
-    rhino_id: Optional[str] = Field(None, description="Optional pipe id for engine='rhinocode' from `rhinocode list --json`.")
-    keep_script: bool = Field(default=False, description="Keep the temporary .py file for debugging.")
+    # rhino_id: Optional pipe id for engine='rhinocode' from `rhinocode list --json`.
+    rhino_id: Optional[str] = Field(None, description="rhinocode pipe ID from 'rhinocode list --json'.")
+    # keep_script: Keep the temporary .py file for debugging.
+    keep_script: bool = Field(default=False)
 
 
 class UndoInput(BaseModel):
@@ -1481,27 +1519,33 @@ class UndoInput(BaseModel):
 
 class LogInput(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
-    limit: int = Field(50, alias="count", description="Max entries to return (default 50).")
+    # limit: Max entries to return (default 50).
+    limit: int = Field(50, alias="count", description='Entry cap; alias: count.')
     errors_only: bool = False
 
 
 class SetCameraInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    location: Optional[list[float]] = Field(None, description="Camera position [x, y, z] in model units. Omit when using box_min/box_max.")
-    target: Optional[list[float]] = Field(None, description="Camera target [x, y, z]. Omit when using box_min/box_max.")
-    lens_length: Optional[float] = Field(None, description="Lens focal length in mm. 50=normal, 24=wide, 135=tele.")
-    projection: Optional[str] = Field(None, description="'perspective' | 'parallel'. Defaults to current.")
-    box_min: Optional[list[float]] = Field(None, description="Bounding box min [x,y,z] to zoom-frame. Provide with box_max - camera distance auto-computed.")
-    box_max: Optional[list[float]] = Field(None, description="Bounding box max [x,y,z] to zoom-frame. Provide with box_min.")
-    fit: Optional[str] = Field(
-        None,
-        description="Disambiguates when BOTH a bbox and a camera are given: 'bbox' frames box_min/box_max, 'camera' uses location/target. Without it, mixing the two modes is rejected.",
-    )
+    # location: Camera position [x, y, z] in model units. Omit when using box_min/box_max.
+    location: Optional[list[float]] = Field(None)
+    # target: Camera target [x, y, z]. Omit when using box_min/box_max.
+    target: Optional[list[float]] = Field(None)
+    # lens_length: Lens focal length in mm. 50=normal, 24=wide, 135=tele.
+    lens_length: Optional[float] = Field(None)
+    # projection: 'perspective' | 'parallel'. Defaults to current.
+    projection: Optional[str] = Field(None, description='perspective/parallel; null keeps current.')
+    # box_min: Bounding box min [x,y,z] to zoom-frame. Provide with box_max - camera distance auto-computed.
+    box_min: Optional[list[float]] = Field(None)
+    # box_max: Bounding box max [x,y,z] to zoom-frame. Provide with box_min.
+    box_max: Optional[list[float]] = Field(None)
+    # fit: Disambiguates when BOTH a bbox and a camera are given: 'bbox' frames box_min/box_max, 'camera' uses location/target. Without it, mixing the two modes is rejected.
+    fit: Optional[str] = Field(None)
 
 
 class GetRhinoCommandsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    filter: str = Field(default="", description="Case-insensitive substring filter. Empty = return all (capped to 200).")
+    # filter: Case-insensitive substring filter. Empty = return all (capped to 200).
+    filter: str = Field(default="", description='Case-insensitive substring; empty returns all, capped at 200.')
 
 
 class LayerMaterialInput(BaseModel):
@@ -1516,8 +1560,10 @@ class LayerMaterialInput(BaseModel):
 
 class RunCommandInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    command: str = Field(..., description="Rhino command string, exactly as typed in the command line (e.g. 'Contour', '_Box 0,0,0 1000,1000,3000').")
-    echo: bool = Field(default=False, description="Echo the command to Rhino's command line. Default False (silent).")
+    # command: Rhino command string, exactly as typed in the command line (e.g. 'Contour', '_Box 0,0,0 1000,1000,3000').
+    command: str = Field(..., description='Rhino command-line string.')
+    # echo: Echo the command to Rhino's command line. Default False (silent).
+    echo: bool = Field(default=False)
 
 
 # Capabilities Resource --------------------------------------------------
@@ -1638,10 +1684,12 @@ async def errors() -> str:
 
 @_tool(name="get_context", annotations=RO)
 async def get_context() -> dict:
-    """Read selection, active view, document units, document summary and latest checkpoint.
+    """Read selection, active view, document units, summary and latest checkpoint for session context.
 
-    Each section is independent; a failed section produces a warning.
-    """
+    Failed sections produce independent warnings."""
+    # Read selection, active view, document units, document summary and latest checkpoint.
+    #
+    # Each section is independent; a failed section produces a warning.
     return await _exec_simple("get_context", {})
 
 
@@ -1691,12 +1739,15 @@ async def arch_defaults_resource() -> dict:
 
 @_tool(name="ping", annotations=RO)
 async def ping(params: Optional[Empty] = None, ctx: Context = None) -> dict:
-    """Health check — verify Rhino bridge is reachable on 127.0.0.1:9544.
+    """Check bridge health and scene_version before modelling.
 
-    Returns: bridge status, Rhino version, document name, model units, scene_version (etag),
-    protocol version, safe_mode flag, MCP server Python path, and dependency status.
-
-    Cheap (sub-ms). Call at conversation start and to check if scene has changed (etag)."""
+    Returns: Rhino/document versions, units, safe mode, client capabilities and dependency status."""
+    # Health check — verify Rhino bridge is reachable on 127.0.0.1:9544.
+    #
+    # Returns: bridge status, Rhino version, document name, model units, scene_version (etag),
+    # protocol version, safe_mode flag, MCP server Python path, and dependency status.
+    #
+    # Cheap (sub-ms). Call at conversation start and to check if scene has changed (etag).
     import sys as _sys
     try:
         async def _probe() -> dict:
@@ -1781,14 +1832,17 @@ async def ping(params: Optional[Empty] = None, ctx: Context = None) -> dict:
 
 @_tool(name="query_scene", annotations=RO)
 async def query_scene(params: QuerySceneInput) -> dict:
-    """Universal scene query - replaces get_context, get_scene_summary, get_objects, list_layers.
+    """Query scene; get_context adds selection/view.
 
-    scope='summary' for full scene summary (counts, bbox, layers).
-    scope='layers' for layer list with counts.
-    scope='objects' (default) with filter={layer, type, name_pattern} and detail=ids/summary/full.
-
-    Phase 2: served from the snapshot cache, so all branches are O(1) or O(M) rather than O(N).
-    Returns scene_version - use it as an etag across calls."""
+    scope: objects/layers/summary/scene; detail: ids/summary/full; filter: layer/type/name_pattern. scene_version: cache etag."""
+    # Universal scene query - replaces get_context, get_scene_summary, get_objects, list_layers.
+    #
+    # scope='summary' for full scene summary (counts, bbox, layers).
+    # scope='layers' for layer list with counts.
+    # scope='objects' (default) with filter={layer, type, name_pattern} and detail=ids/summary/full.
+    #
+    # Phase 2: served from the snapshot cache, so all branches are O(1) or O(M) rather than O(N).
+    # Returns scene_version - use it as an etag across calls.
     return await _exec_simple("query_scene", params.model_dump(exclude_none=True))
 
 
@@ -1802,25 +1856,28 @@ async def list_objects(params: QuerySceneInput) -> dict:
 
 @_tool(name="create_object", annotations=WR)
 async def create_object(params: CreateObjectInput) -> dict:
-    """Universal creation tool. Prefer this over primitive-specific tools.
+    """Create architectural elements/primitives; prefer over scripts.
 
-    Architecture types route to specialized creators (wall, slab, column, opening, roof,
-    massing, core). Primitives (box, sphere, cylinder, etc.) go through the generic path.
-
-    Returns object_ids and bounding_box. Pass measure=true to also compute area/volume
-    (off by default - saves a Brep integration on every floor of a 30-floor stack).
-
-    UNITS: every example below is in MILLIMETRES. Values are raw model units and are never
-    converted - in a metres document use 6.0 rather than 6000. Call ping first and read
-    unit_system. The response echoes unit_system plus a warning if the new geometry looks
-    off by ~1000x for the document's units.
-
-    Examples:
-    - type='massing', params={footprint:[[0,0,0],[30000,0,0],[30000,18000,0],[0,18000,0]], levels:4, level_height:3600}
-    - type='wall', params={start_point:[0,0,0], end_point:[6000,0,0], height:3000, thickness:200}
-    - type='box', params={origin:[0,0,0], size_x:8000, size_y:8000, size_z:3600}
-    - type='core', params={boundary:[[9000,6000,0],[15000,6000,0],[15000,12000,0],[9000,12000,0]], height:14400}
-    """
+    Raw units (ping.unit_system), never converted. measure adds area/volume.
+    Returns: object_ids, bounding_box, unit_system."""
+    # Universal creation tool. Prefer this over primitive-specific tools.
+    #
+    # Architecture types route to specialized creators (wall, slab, column, opening, roof,
+    # massing, core). Primitives (box, sphere, cylinder, etc.) go through the generic path.
+    #
+    # Returns object_ids and bounding_box. Pass measure=true to also compute area/volume
+    # (off by default - saves a Brep integration on every floor of a 30-floor stack).
+    #
+    # UNITS: every example below is in MILLIMETRES. Values are raw model units and are never
+    # converted - in a metres document use 6.0 rather than 6000. Call ping first and read
+    # unit_system. The response echoes unit_system plus a warning if the new geometry looks
+    # off by ~1000x for the document's units.
+    #
+    # Examples:
+    # - type='massing', params={footprint:[[0,0,0],[30000,0,0],[30000,18000,0],[0,18000,0]], levels:4, level_height:3600}
+    # - type='wall', params={start_point:[0,0,0], end_point:[6000,0,0], height:3000, thickness:200}
+    # - type='box', params={origin:[0,0,0], size_x:8000, size_y:8000, size_z:3600}
+    # - type='core', params={boundary:[[9000,6000,0],[15000,6000,0],[15000,12000,0],[9000,12000,0]], height:14400}
     kind = params.type.lower()
     problems = V.choice(kind, "type", "wall slab floor column opening window door roof mass massing building_mass core point line polyline circle arc ellipse curve box sphere cone cylinder surface".split())
     gp = params.params
@@ -1870,12 +1927,15 @@ async def create_object(params: CreateObjectInput) -> dict:
 
 @_tool(name="transform_objects", annotations=WR)
 async def transform_objects(params: TransformObjectsInput) -> dict:
-    """Universal transform tool - replaces move/rotate/scale/mirror/array.
+    """Transform objects; operations chain output IDs.
 
-    For one transform, use shorthand fields. For chained transforms, use operations[]:
-    each op's output object_ids feed the next, so you can move-then-array in a single call.
-
-    Selectors: 'selected', 'all', 'last_created', 'by_layer:Wall', 'by_name:Floor*', or GUIDs."""
+    Selectors: selected/all/last_created/by_layer:Name/by_name:Pattern/GUIDs."""
+    # Universal transform tool - replaces move/rotate/scale/mirror/array.
+    #
+    # For one transform, use shorthand fields. For chained transforms, use operations[]:
+    # each op's output object_ids feed the next, so you can move-then-array in a single call.
+    #
+    # Selectors: 'selected', 'all', 'last_created', 'by_layer:Wall', 'by_name:Floor*', or GUIDs.
     problems = V.ids(params.object_ids, "object_ids")
     ops = params.operations or [params.model_dump(exclude_none=True)]
     for i, op in enumerate(ops):
@@ -1917,33 +1977,36 @@ async def modify_object(params: ModifyObjectInput) -> dict:
 
 @_tool(name="batch", annotations=WR)
 async def batch(params: BatchCommandInput, ctx: Context = None) -> dict:
-    """Run many Rhino commands in one round-trip. Supports atomic rollback and $N references.
+    """Batch known commands; call separately to inspect intermediate results.
 
-    WHEN TO USE BATCH (already know all params upfront):
-    - Creating many independent objects (walls, slabs, columns in bulk)
-    - Layer setup, material assignment, bulk visibility changes
-    - Linked ops via $N reference (e.g. massing -> derive_floors in one shot)
-
-    WHEN TO USE INDIVIDUAL TOOL CALLS INSTEAD (step-by-step is more accurate):
-    - You need to READ a result before deciding the next step (inspect IDs, bbox, count)
-    - Complex boolean/modification ops where geometry must be verified first
-    - Placing openings referencing wall IDs returned from a previous create
-    - Any workflow needing capture_viewport or validate_objects between steps
-    - Debugging: one tool at a time isolates failures
-    - Any op where a wrong param would be hard to undo
-
-    RULE: if the next command depends on INSPECTING this command's output (not just
-    chaining IDs via $N), use individual calls. If you already know all params, batch.
-
-    Each sub-command: {"type": "<command_name>", "params": {...}}
-
-    References: "$N" resolves to the Nth (1-indexed) prior result:
-        $1.object_ids[0]      -> first GUID created by op 1
-        $2.mass_id            -> mass_id field from op 2
-
-    With atomic=True: whole batch rolls back on any failure (one undo record).
-    With atomic=False: each sub-op commits independently - use for large bulk builds.
-    Legacy commands (any name from rhino://capabilities) are callable inside batch."""
+    atomic=true rolls back all on failure; false commits each op."""
+    # Run many Rhino commands in one round-trip. Supports atomic rollback and $N references.
+    #
+    # WHEN TO USE BATCH (already know all params upfront):
+    # - Creating many independent objects (walls, slabs, columns in bulk)
+    # - Layer setup, material assignment, bulk visibility changes
+    # - Linked ops via $N reference (e.g. massing -> derive_floors in one shot)
+    #
+    # WHEN TO USE INDIVIDUAL TOOL CALLS INSTEAD (step-by-step is more accurate):
+    # - You need to READ a result before deciding the next step (inspect IDs, bbox, count)
+    # - Complex boolean/modification ops where geometry must be verified first
+    # - Placing openings referencing wall IDs returned from a previous create
+    # - Any workflow needing capture_viewport or validate_objects between steps
+    # - Debugging: one tool at a time isolates failures
+    # - Any op where a wrong param would be hard to undo
+    #
+    # RULE: if the next command depends on INSPECTING this command's output (not just
+    # chaining IDs via $N), use individual calls. If you already know all params, batch.
+    #
+    # Each sub-command: {"type": "<command_name>", "params": {...}}
+    #
+    # References: "$N" resolves to the Nth (1-indexed) prior result:
+    #     $1.object_ids[0]      -> first GUID created by op 1
+    #     $2.mass_id            -> mass_id field from op 2
+    #
+    # With atomic=True: whole batch rolls back on any failure (one undo record).
+    # With atomic=False: each sub-op commits independently - use for large bulk builds.
+    # Legacy commands (any name from rhino://capabilities) are callable inside batch.
     raw_commands = [c.model_dump() for c in params.commands]
     return await _exec_batch(
         raw_commands, atomic=params.atomic, stop_on_error=params.stop_on_error, ctx=ctx)
@@ -1953,28 +2016,37 @@ async def batch(params: BatchCommandInput, ctx: Context = None) -> dict:
 
 @_tool(name="derive_floors_from_mass", annotations=WR)
 async def derive_floors_from_mass(params: DeriveFloorsFromMassInput, ctx: Context = None) -> dict:
-    """Section a massing solid at floor heights and extrude each section into a slab.
+    """Section a mass into slabs; use create_object for the initial mass.
 
-    Variable level_heights[] for non-uniform floor heights (e.g. taller ground floor).
-    Pair with create_object(type='massing') in a batch - chain via $1.mass_id."""
+    level_heights supports variable floors; batch can reference $1.mass_id. Dimensions use model units."""
+    # Section a massing solid at floor heights and extrude each section into a slab.
+    #
+    # Variable level_heights[] for non-uniform floor heights (e.g. taller ground floor).
+    # Pair with create_object(type='massing') in a batch - chain via $1.mass_id.
     return await _exec_simple(
         "derive_floors_from_mass", params.model_dump(exclude_none=True), ctx=ctx)
 
 
 @_tool(name="create_core", annotations=WR)
 async def create_core(params: CreateCoreInput) -> dict:
-    """Create a building core as a unit - perimeter walls plus lift, stair, and shaft modules.
+    """Create core perimeter walls and lift/stair/shaft modules together.
 
-    Optional punch_through[] subtracts the core modules from listed massing solids,
-    carving the actual voids in your floor stack."""
+    punch_through subtracts modules from listed massing solids. Dimensions use model units."""
+    # Create a building core as a unit - perimeter walls plus lift, stair, and shaft modules.
+    #
+    # Optional punch_through[] subtracts the core modules from listed massing solids,
+    # carving the actual voids in your floor stack.
     return await _exec_simple("create_core", params.model_dump(exclude_none=True))
 
 
 @_tool(name="place_openings_on_facade", annotations=WR)
 async def place_openings_on_facade(params: PlaceOpeningsInput, ctx: Context = None) -> dict:
-    """Distribute repeated openings (windows or doors) along walls at a constant rhythm.
+    """Repeat windows/doors along walls; use create_object for a single opening.
 
-    The whole facade in one call. Pass wall_ids=['by_layer:Wall'] to facade-ize every wall."""
+    wall_ids accepts selectors such as by_layer:Wall. Dimensions use model units."""
+    # Distribute repeated openings (windows or doors) along walls at a constant rhythm.
+    #
+    # The whole facade in one call. Pass wall_ids=['by_layer:Wall'] to facade-ize every wall.
     problems = V.ids(params.wall_ids, "wall_ids") + V.positive(params.model_dump(), ("rhythm", "width", "height"))
     if params.height is None and params.head <= params.sill:
         problems.append(V.problem("head", "head must exceed sill", "Set head > sill, or supply a positive height."))
@@ -1994,17 +2066,20 @@ async def align_to_grid(params: AlignGridInput) -> dict:
 
 @_tool(name="report_areas", annotations=RO)
 async def report_areas(params: ReportAreasInput, ctx: Context = None) -> dict:
-    """GFA / NFA-style area schedule grouped by layer, level, or name.
+    """Report areas by layer/level/name; scope fast checks during modelling.
 
-    For solid Breps with known volume and bbox height, plan_area = volume / height.
-    Falls back to top-face area, then to bbox footprint.
-
-    PERFORMANCE: mode='fast' (default) only integrates volume for CLOSED solids -
-    volume is undefined for an open shell anyway, and integrating hundreds of vault
-    webs or roof planes is what made this time out on large models. Scope it
-    (scope='by_layer:Building') for a phase check, and use mode='exact' with a raised
-    timeout_seconds for a final schedule. The response reports how many volumes were
-    actually computed and how many were skipped."""
+    Plan area: volume/height, then top-face area, then bbox footprint."""
+    # GFA / NFA-style area schedule grouped by layer, level, or name.
+    #
+    # For solid Breps with known volume and bbox height, plan_area = volume / height.
+    # Falls back to top-face area, then to bbox footprint.
+    #
+    # PERFORMANCE: mode='fast' (default) only integrates volume for CLOSED solids -
+    # volume is undefined for an open shell anyway, and integrating hundreds of vault
+    # webs or roof planes is what made this time out on large models. Scope it
+    # (scope='by_layer:Building') for a phase check, and use mode='exact' with a raised
+    # timeout_seconds for a final schedule. The response reports how many volumes were
+    # actually computed and how many were skipped.
     return await _exec_simple("report_areas", params.model_dump(exclude_none=True), ctx=ctx)
 
 
@@ -2055,64 +2130,77 @@ async def check_intersection(params: CheckIntInput) -> dict:
 
 @_tool(name="validate_objects", annotations=RO)
 async def validate_objects(params: ValidateInput) -> dict:
-    """Check geometry health. Separates REAL corruption from mere openness.
+    """Check Brep health; use assert_geometry for intent.
 
-    - `invalid`: corrupt breps - always fix these.
-    - `open`: not closed. Legitimate for single-surface roofs, vault webs and glazing.
-      Each entry carries naked_edge_count/naked_edge_length, so a hairline gap (short
-      total length on something that should be solid) is distinguishable from a
-      deliberately open surface. Pass expect_shells=true when open geometry is intended
-      and they stop being counted as issues.
-
-    Scope it instead of scanning the whole scene: `layer`, `name_pattern`, or
-    `since_version` (from get_tracker_version) to validate only what you just created."""
+    Repair invalid Breps. expect_shells marks intentional openness; naked-edge counts/lengths expose gaps."""
+    # Check geometry health. Separates REAL corruption from mere openness.
+    #
+    # - `invalid`: corrupt breps - always fix these.
+    # - `open`: not closed. Legitimate for single-surface roofs, vault webs and glazing.
+    #   Each entry carries naked_edge_count/naked_edge_length, so a hairline gap (short
+    #   total length on something that should be solid) is distinguishable from a
+    #   deliberately open surface. Pass expect_shells=true when open geometry is intended
+    #   and they stop being counted as issues.
+    #
+    # Scope it instead of scanning the whole scene: `layer`, `name_pattern`, or
+    # `since_version` (from get_tracker_version) to validate only what you just created.
     return await _exec_simple("validate_objects", params.model_dump(exclude_none=True))
 
 
 @_tool(name="assert_geometry", annotations=RO)
 async def assert_geometry(params: AssertGeometryInput) -> dict:
-    """Assert what the geometry MEANS - catches the errors brep validity cannot.
+    """Check geometry intent after generation; use validate_objects for Brep corruption.
 
-    Agents generating thousands of parametric objects make arithmetic and wiring
-    mistakes (doubled base heights, swapped arguments, cutters added instead of
-    subtracted) that produce perfectly valid, closed, non-degenerate solids.
-    Run this right after a generation step, while the fix is still cheap.
-
-    Returns pass/fail per assertion with the offending object ids.
-
-    Example - a floor of vault webs that must crown at 33.0m, stay inside the
-    building envelope, and not float:
-        assertions=[
-          {"kind":"bbox","selector":"by_name:nave_web","z_max":33.0,"tol":0.01},
-          {"kind":"envelope","selector":"all","box":[[0,-24,-1],[130,24,97]]},
-          {"kind":"supported","selector":"last_created","max_gap":0.15},
-          {"kind":"count","selector":"by_layer:Vault","expect":60}
-        ]"""
+    Returns: pass/fail per assertion and offending IDs."""
+    # Assert what the geometry MEANS - catches the errors brep validity cannot.
+    #
+    # Agents generating thousands of parametric objects make arithmetic and wiring
+    # mistakes (doubled base heights, swapped arguments, cutters added instead of
+    # subtracted) that produce perfectly valid, closed, non-degenerate solids.
+    # Run this right after a generation step, while the fix is still cheap.
+    #
+    # Returns pass/fail per assertion with the offending object ids.
+    #
+    # Example - a floor of vault webs that must crown at 33.0m, stay inside the
+    # building envelope, and not float:
+    #     assertions=[
+    #       {"kind":"bbox","selector":"by_name:nave_web","z_max":33.0,"tol":0.01},
+    #       {"kind":"envelope","selector":"all","box":[[0,-24,-1],[130,24,97]]},
+    #       {"kind":"supported","selector":"last_created","max_gap":0.15},
+    #       {"kind":"count","selector":"by_layer:Vault","expect":60}
+    #     ]
     return await _exec_simple("assert_geometry", params.model_dump(exclude_none=True))
 
 
 @_tool(name="assert_dimensions", annotations=RO)
 async def assert_dimensions(params: AssertDimensionsInput) -> dict:
-    """Check measured dimensions against the brief - target vs actual vs deviation.
+    """Check brief dimensions; omit target to measure.
 
-    This is the QA call for brief-driven work. "The nave is 12.5m clear and the vault
-    crowns at 33m" is checkable; "the geometry is valid" is not. Pair it with
-    set_design_brief so the numbers you assert are the numbers you promised.
-
-    A consistent deviation SIGN across several rows usually means one wrong base
-    coordinate rather than many wrong objects - the response says so."""
+    Returns: target/actual/deviation, consistent-sign coordinate-error hints."""
+    # Check measured dimensions against the brief - target vs actual vs deviation.
+    #
+    # This is the QA call for brief-driven work. "The nave is 12.5m clear and the vault
+    # crowns at 33m" is checkable; "the geometry is valid" is not. Pair it with
+    # set_design_brief so the numbers you assert are the numbers you promised.
+    #
+    # A consistent deviation SIGN across several rows usually means one wrong base
+    # coordinate rather than many wrong objects - the response says so.
     return await _exec_simple("assert_dimensions", params.model_dump(exclude_none=True))
 
 
 @_tool(name="capture_elevations", annotations=RO)
 async def capture_elevations(params: CaptureElevationsInput) -> Any:
-    """A full orthographic set (N/S/E/W + plan + hero) in one call, consistently framed.
+    """Capture consistently framed N/S/E/W, plan and hero views; use capture_viewport for one view.
 
-    Every view frames the SAME selection, so the scales are comparable. Use
-    exclude_layers to keep a ground slab or site context out of the FIT - otherwise
-    it dominates the bounding box and the building shrinks in every frame.
-
-    Returns one image per view plus metadata; the viewport is restored afterwards."""
+    exclude_layers affects fit only. Viewport is restored.
+    Returns: images and per-view metadata."""
+    # A full orthographic set (N/S/E/W + plan + hero) in one call, consistently framed.
+    #
+    # Every view frames the SAME selection, so the scales are comparable. Use
+    # exclude_layers to keep a ground slab or site context out of the FIT - otherwise
+    # it dominates the bounding box and the building shrinks in every frame.
+    #
+    # Returns one image per view plus metadata; the viewport is restored afterwards.
     payload = params.model_dump(exclude_none=True)
     result = await _exec_simple("capture_elevations", payload)
     frames = result.get("frames") if isinstance(result, dict) else None
@@ -2127,23 +2215,29 @@ async def capture_elevations(params: CaptureElevationsInput) -> Any:
 
 @_tool(name="find_unsupported", annotations=RO)
 async def find_unsupported(params: FindUnsupportedInput) -> dict:
-    """Find objects floating in space - nothing beneath them within max_gap.
+    """Find floating objects by bbox gap, worst first.
 
-    Catches floating spires, pinnacles, statues and disconnected drums: the defect
-    class that otherwise survives until a human notices it in a render. Results are
-    sorted worst-gap first. Bbox-based, so deliberately cantilevered or interlocking
-    geometry can appear as a false positive."""
+    Cantilevers/interlocking geometry may be false positives."""
+    # Find objects floating in space - nothing beneath them within max_gap.
+    #
+    # Catches floating spires, pinnacles, statues and disconnected drums: the defect
+    # class that otherwise survives until a human notices it in a render. Results are
+    # sorted worst-gap first. Bbox-based, so deliberately cantilevered or interlocking
+    # geometry can appear as a false positive.
     return await _exec_simple("find_unsupported", params.model_dump(exclude_none=True))
 
 
 @_tool(name="section_preview", annotations=RO)
 async def section_preview(params: SectionPreviewInput) -> Any:
-    """Cheap interior inspection: clip at a station, look square at the cut, restore.
+    """Inspect temporary interior cut; create_section/cut_section persist it.
 
-    One call to see inside the model - open shafts, floating drums, missing floors,
-    roof planes that stop short. Far faster than hunting camera angles, and unlike
-    create_section/cut_section it creates no permanent geometry: the clipping plane
-    and camera are always restored."""
+    Restores clipping/camera; as_json: base64 metadata."""
+    # Cheap interior inspection: clip at a station, look square at the cut, restore.
+    #
+    # One call to see inside the model - open shafts, floating drums, missing floors,
+    # roof planes that stop short. Far faster than hunting camera angles, and unlike
+    # create_section/cut_section it creates no permanent geometry: the clipping plane
+    # and camera are always restored.
     payload = params.model_dump(exclude_none=True)
     as_json = payload.pop("as_json", False)
     result = await _exec_simple("section_preview", payload)
@@ -2161,22 +2255,25 @@ _RESERVED_MODULES = {"rab", "os", "sys", "io", "re", "math", "json", "Rhino", "S
 
 @_tool(name="write_module", annotations=WI)
 async def write_module(params: WriteModuleInput) -> dict:
-    """Save a reusable Python module that execute_script can import.
+    """Save Python modules for execute_script imports.
 
-    Write your geometry library ONCE, then `import mylib` (or `rab.use('mylib')` to
-    hot-reload) in every later script instead of re-pasting hundreds of lines.
-
-    The file is written by the MCP server, never by code running inside Rhino, so
-    it cannot leave a locked handle behind. Re-writing the same name is safe -
-    use `rab.use(name)` to pick up the new version without restarting Rhino.
-
-    SCOPE: modules are stored per USER, not per document, so a generic name like
-    `site` or `build` will be silently shared by every project. Prefix names with
-    the project (`zb_tower`, `nd_vault`) to avoid collisions.
-
-    NOTE: `rab.use(name)` re-imports the module fresh, which discards any runtime
-    monkey-patching you did to it — re-apply patches after reloading, or better,
-    put the parameter you are iterating on in the module itself."""
+    Shared per user across documents: prefix names by project. rab.use(name) reloads edits, discarding runtime monkey patches."""
+    # Save a reusable Python module that execute_script can import.
+    #
+    # Write your geometry library ONCE, then `import mylib` (or `rab.use('mylib')` to
+    # hot-reload) in every later script instead of re-pasting hundreds of lines.
+    #
+    # The file is written by the MCP server, never by code running inside Rhino, so
+    # it cannot leave a locked handle behind. Re-writing the same name is safe -
+    # use `rab.use(name)` to pick up the new version without restarting Rhino.
+    #
+    # SCOPE: modules are stored per USER, not per document, so a generic name like
+    # `site` or `build` will be silently shared by every project. Prefix names with
+    # the project (`zb_tower`, `nd_vault`) to avoid collisions.
+    #
+    # NOTE: `rab.use(name)` re-imports the module fresh, which discards any runtime
+    # monkey-patching you did to it — re-apply patches after reloading, or better,
+    # put the parameter you are iterating on in the module itself.
     name = record_adjustment("name", params.name, params.name.strip(), "Removed surrounding whitespace")
     if not _MODULE_NAME_OK.match(name):
         return {"status": "error", "error_code": "INVALID_MODULE_NAME",
@@ -2247,20 +2344,26 @@ async def read_module(params: ModuleNameInput) -> dict:
 
 @_tool(name="detect_clashes", annotations=RO)
 async def detect_clashes(params: DetectClashesInput, ctx: Context = None) -> dict:
-    """Real clash / coordination check. Broad phase: an RTree over bounding boxes finds candidate
-    pairs; narrow phase: a true Brep-Brep intersection (not just bbox overlap) with tolerance
-    confirms real contact. Returns each clashing pair with a contact point, intersection length,
-    and kind ('overlap' = hard interpenetration, 'touch'/'intersect' = surfaces meet). Scope with
-    object_ids/layer; empty scope checks every solid in the scene."""
+    """Find Brep intersections; check_intersection tests only bboxes.
+
+    Returns: pairs, contact point, intersection length, overlap/touch/intersect kind."""
+    # Real clash / coordination check. Broad phase: an RTree over bounding boxes finds candidate
+    # pairs; narrow phase: a true Brep-Brep intersection (not just bbox overlap) with tolerance
+    # confirms real contact. Returns each clashing pair with a contact point, intersection length,
+    # and kind ('overlap' = hard interpenetration, 'touch'/'intersect' = surfaces meet). Scope with
+    # object_ids/layer; empty scope checks every solid in the scene.
     return await _exec_simple("detect_clashes", params.model_dump(exclude_none=True), ctx=ctx)
 
 
 @_tool(name="select_by_semantic", annotations=RO)
 async def select_by_semantic(params: SemanticSelectInput) -> dict:
-    """Semantic selection by type + level + facing orientation -- e.g. 'all south-facing windows on
-    level 3' is type='opening', level=3, orientation='S'. Orientation is derived from each element's
-    geometry (largest near-vertical face normal); +Y is treated as North. Optionally selects the
-    matches in Rhino and always returns their ids with type/level/orientation."""
+    """Find elements by type/level/facing; select_objects uses known IDs.
+
+    Facing uses the largest near-vertical face normal; +Y=North. Returns IDs/type/level/orientation; select changes selection."""
+    # Semantic selection by type + level + facing orientation -- e.g. 'all south-facing windows on
+    # level 3' is type='opening', level=3, orientation='S'. Orientation is derived from each element's
+    # geometry (largest near-vertical face normal); +Y is treated as North. Optionally selects the
+    # matches in Rhino and always returns their ids with type/level/orientation.
     return await _exec_simple("select_by_semantic", params.model_dump(exclude_none=True))
 
 
@@ -2268,23 +2371,26 @@ async def select_by_semantic(params: SemanticSelectInput) -> dict:
 
 @_tool(name="capture_viewport", annotations=RO)
 async def capture_viewport(params: CaptureInput) -> Any:
-    """Capture the active viewport as JPEG (default for shaded) or PNG (default for wireframe).
+    """Capture one view; capture_review_set gives multiple angles.
 
-    Phase 1 - no disk round-trip. format='auto' picks based on display mode.
-    restore_state=True (default) saves and restores the viewport camera + display mode after
-    capture, so inspecting the model from any angle never disrupts the user's current view.
-    Pass view='Top' and/or display_mode= to temporarily switch before capturing.
-    For explicit camera overrides, either use capture_inspection_view or pass
-    view={location:[x,y,z], target:[x,y,z], projection:'parallel|perspective', lens_length:35}.
-
-    FRAMING: width/height set the output RESOLUTION, and the live viewport's aspect is
-    unrelated to it, so a differently-shaped request widens the field of view rather than
-    reframing. Do not hunt for a camera - pass `fit` and let the server solve it:
-        capture_viewport(fit="by_layer:Massing", width=1600, height=900)
-        capture_viewport(fit={"selector": "all", "margin": 0.1}, width=1200, height=1200)
-    fit frames that selection exactly to the requested aspect, and is repeatable.
-
-    Pass as_json=true to get the base64 JSON payload instead of MCP image content."""
+    auto: JPEG shaded/PNG wireframe. Reframe with fit, not resolution. restore_state: restore camera/mode. Coordinates: model units; lens_length: mm."""
+    # Capture the active viewport as JPEG (default for shaded) or PNG (default for wireframe).
+    #
+    # Phase 1 - no disk round-trip. format='auto' picks based on display mode.
+    # restore_state=True (default) saves and restores the viewport camera + display mode after
+    # capture, so inspecting the model from any angle never disrupts the user's current view.
+    # Pass view='Top' and/or display_mode= to temporarily switch before capturing.
+    # For explicit camera overrides, either use capture_inspection_view or pass
+    # view={location:[x,y,z], target:[x,y,z], projection:'parallel|perspective', lens_length:35}.
+    #
+    # FRAMING: width/height set the output RESOLUTION, and the live viewport's aspect is
+    # unrelated to it, so a differently-shaped request widens the field of view rather than
+    # reframing. Do not hunt for a camera - pass `fit` and let the server solve it:
+    #     capture_viewport(fit="by_layer:Massing", width=1600, height=900)
+    #     capture_viewport(fit={"selector": "all", "margin": 0.1}, width=1200, height=1200)
+    # fit frames that selection exactly to the requested aspect, and is repeatable.
+    #
+    # Pass as_json=true to get the base64 JSON payload instead of MCP image content.
     payload = params.model_dump(exclude_none=True)
     as_json = payload.pop("as_json", False)
     if isinstance(payload.get("view"), dict):
@@ -2298,9 +2404,10 @@ async def capture_viewport(params: CaptureInput) -> Any:
 
 @_tool(name="capture_viewport_json", annotations=RO)
 async def capture_viewport_json(params: CaptureInput) -> dict:
-    """Capture the viewport and return the full JSON payload with base64 + metadata.
-
-    Alias for capture_viewport(as_json=true) - kept for backward compatibility (full profile only)."""
+    """Return capture_viewport as base64 JSON metadata; equivalent to as_json=true."""
+    # Capture the viewport and return the full JSON payload with base64 + metadata.
+    #
+    # Alias for capture_viewport(as_json=true) - kept for backward compatibility (full profile only).
     payload = params.model_dump(exclude_none=True)
     payload.pop("as_json", None)
     if isinstance(payload.get("view"), dict):
@@ -2326,9 +2433,12 @@ async def get_viewport_image(params: CaptureInput) -> Any:
 
 @_tool(name="capture_inspection_view", annotations=RO)
 async def capture_inspection_view(params: InspectionCaptureInput) -> Any:
-    """Temporarily inspect from a requested camera, return an image, then restore the viewport.
+    """Capture from a temporary camera; capture_viewport(view={...}) also accepts camera overrides.
 
-    Pass as_json=true to get the base64 JSON payload instead of MCP image content."""
+    Restores by default; as_json returns base64/metadata. Coordinates use model units; lens_length is mm."""
+    # Temporarily inspect from a requested camera, return an image, then restore the viewport.
+    #
+    # Pass as_json=true to get the base64 JSON payload instead of MCP image content.
     payload = params.model_dump(exclude_none=True)
     as_json = payload.pop("as_json", False)
     result = await _exec_simple("capture_inspection_view", payload)
@@ -2337,9 +2447,10 @@ async def capture_inspection_view(params: InspectionCaptureInput) -> Any:
 
 @_tool(name="capture_inspection_view_json", annotations=RO)
 async def capture_inspection_view_json(params: InspectionCaptureInput) -> dict:
-    """Inspection capture with full JSON metadata instead of image-only content.
-
-    Alias for capture_inspection_view(as_json=true) - kept for backward compatibility (full profile only)."""
+    """Return capture_inspection_view as base64 JSON metadata; equivalent to as_json=true."""
+    # Inspection capture with full JSON metadata instead of image-only content.
+    #
+    # Alias for capture_inspection_view(as_json=true) - kept for backward compatibility (full profile only).
     payload = params.model_dump(exclude_none=True)
     payload.pop("as_json", None)
     return await _exec_simple("capture_inspection_view", payload)
@@ -2347,12 +2458,14 @@ async def capture_inspection_view_json(params: InspectionCaptureInput) -> dict:
 
 @_tool(name="capture_review_set", annotations=RO)
 async def capture_review_set(params: ReviewCaptureInput) -> Any:
-    """Capture a multi-angle architectural review set in one call.
+    """Capture multiple angles; capture_viewport gives one.
 
-    Returns metadata + image blocks for hero, plan, elevation, and detail views.
-    Use this after geometry edits so the AI can self-debug without asking the user
-    to rotate the Rhino viewport.
-    """
+    Coordinates: model units. Returns: per-view metadata/images."""
+    # Capture a multi-angle architectural review set in one call.
+    #
+    # Returns metadata + image blocks for hero, plan, elevation, and detail views.
+    # Use this after geometry edits so the AI can self-debug without asking the user
+    # to rotate the Rhino viewport.
     target = params.target or [0.0, 0.0, 0.0]
     box_min = params.box_min
     box_max = params.box_max
@@ -2435,11 +2548,13 @@ async def capture_review_set(params: ReviewCaptureInput) -> Any:
 
 @_tool(name="compare_before_after", annotations=WR)
 async def compare_before_after(params: BeforeAfterInput) -> Any:
-    """Capture before, run a batch, capture after, and return visual diff metrics.
+    """Compare batch before/after pixels; batch alone skips captures.
 
-    This is the model's QA loop: see the starting state, perform edits atomically,
-    see the result, and get a coarse pixel-change score in one tool call.
-    """
+    Returns: captures, batch results, diff metrics/image."""
+    # Capture before, run a batch, capture after, and return visual diff metrics.
+    #
+    # This is the model's QA loop: see the starting state, perform edits atomically,
+    # see the result, and get a coarse pixel-change score in one tool call.
     capture_params = params.capture.model_dump(exclude_none=True)
     capture_params.pop("as_json", None)
     capture_params["restore_state"] = True
@@ -2503,18 +2618,21 @@ async def set_selection(params: SelectInput) -> dict:
 
 @_tool(name="set_camera", annotations=WI)
 async def set_camera(params: SetCameraInput) -> dict:
-    """Precisely position the viewport camera.
+    """Set camera or frame bbox; set_view uses named projections.
 
-    Two MUTUALLY EXCLUSIVE modes:
-    1. Explicit camera: location + target (+ optional lens_length, projection).
-    2. Bbox framing: box_min + box_max - camera distance auto-computed to fit the box.
-
-    Passing both is ambiguous and is rejected unless you also pass fit='bbox' or
-    fit='camera' to say which one wins. (Previously the server silently picked one.)
-
-    Examples:
-        set_camera(location=[10000, -15000, 8000], target=[0, 0, 3000])
-        set_camera(box_min=[0,0,0], box_max=[12000,8000,15000], projection="perspective")"""
+    location+target or box_min+box_max; mixed modes need fit='bbox'/'camera'. Coordinates: model units; lens_length: mm."""
+    # Precisely position the viewport camera.
+    #
+    # Two MUTUALLY EXCLUSIVE modes:
+    # 1. Explicit camera: location + target (+ optional lens_length, projection).
+    # 2. Bbox framing: box_min + box_max - camera distance auto-computed to fit the box.
+    #
+    # Passing both is ambiguous and is rejected unless you also pass fit='bbox' or
+    # fit='camera' to say which one wins. (Previously the server silently picked one.)
+    #
+    # Examples:
+    #     set_camera(location=[10000, -15000, 8000], target=[0, 0, 3000])
+    #     set_camera(box_min=[0,0,0], box_max=[12000,8000,15000], projection="perspective")
     problems = V.positive(params.model_dump(), ("lens_length",))
     for key in ("location", "target", "box_min", "box_max"):
         if getattr(params, key) is not None:
@@ -2553,10 +2671,11 @@ async def set_camera(params: SetCameraInput) -> dict:
 
 @_tool(name="get_rhino_commands", annotations=RO)
 async def get_rhino_commands(params: GetRhinoCommandsInput) -> dict:
-    """List all registered Rhino command names (live, not hardcoded).
-
-    Use this to discover whether a command like Contour, FilletEdge, or ProjectCurves exists
-    before calling it via execute_script or batch. filter narrows by substring (case-insensitive)."""
+    """Discover live Rhino commands before run_command."""
+    # List all registered Rhino command names (live, not hardcoded).
+    #
+    # Use this to discover whether a command like Contour, FilletEdge, or ProjectCurves exists
+    # before calling it via execute_script or batch. filter narrows by substring (case-insensitive).
     return await _exec_simple("get_rhino_commands", params.model_dump())
 
 
@@ -2653,13 +2772,16 @@ async def delete_objects(
     ctx: Context = None,
     gate: Annotated[ElicitationResult[_Confirmation], Resolve(_delete_gate)] = None,
 ) -> dict:
-    """Delete objects by GUID or selector string: 'all', 'by_layer:Layer', 'by_name:Pattern', 'selected'.
+    """Delete GUIDs or selectors: all, by_layer:Layer, by_name:Pattern, selected.
 
-    Large deletes (RHINO_CONFIRM_DELETE_OVER, default 25 objects) and anything under
-    'all' need the user's go-ahead. If the client can ask the user, it does. If it
-    cannot, the first call returns status 'needs_confirmation' with the facts: re-call
-    with confirm=true only if that matches what the user asked for, otherwise ask them
-    in chat. Status 'cancelled' means the user said no - do not retry; ask them in chat."""
+    'all' and large deletes (RHINO_CONFIRM_DELETE_OVER, default 25) require user agreement. Clients with elicitation ask directly; confirm=true cannot bypass it. Otherwise needs_confirmation returns the facts: re-call with confirm=true only if the user requested that deletion. cancelled means declined: do not retry; ask in chat."""
+    # Delete objects by GUID or selector string: 'all', 'by_layer:Layer', 'by_name:Pattern', 'selected'.
+    #
+    # Large deletes (RHINO_CONFIRM_DELETE_OVER, default 25 objects) and anything under
+    # 'all' need the user's go-ahead. If the client can ask the user, it does. If it
+    # cannot, the first call returns status 'needs_confirmation' with the facts: re-call
+    # with confirm=true only if that matches what the user asked for, otherwise ask them
+    # in chat. Status 'cancelled' means the user said no - do not retry; ask them in chat.
     may_run, verdict, response = _decide(gate)
     if not may_run:
         if response is not None:
@@ -2674,40 +2796,42 @@ async def delete_objects(
 
 @_tool(name="execute_script", annotations=WR)
 async def execute_script(params: ScriptInput, ctx: Context = None) -> dict:
-    """Run arbitrary Python inside Rhino. Powerful escape hatch — prefer structured tools.
+    """Run IronPython 2 in Rhino; prefer structured tools; Python 3: execute_python3.
 
-    START WITH `rab.help()` — it prints the whole helper API with signatures AND the
-    document's unit system, so you never guess a name or a scale.
-
-    KNOWN RHINOCOMMON TRAPS (these fail SILENTLY and produce plausible geometry —
-    use the rab wrapper instead of the raw call):
-      - Curve.CreateInterpolatedCurve(pts, 3, ChordPeriodic) returns an OPEN,
-        non-periodic curve. Lofting it splits the skin at the seam.  -> rab.periodic_curve(pts)
-      - Lofted+capped Breps often come back with INWARD normals, and a boolean
-        difference against an inverted solid ADDS material (recesses become bulges).
-        AddBrep() re-orients on insert, so auditing the document afterwards shows
-        nothing wrong.  -> rab.orient(brep); rab.boolean_diff already checks this.
-      - Brep.CreatePlanarBreps needs an explicit System.Array[Curve]; a single Curve
-        silently returns zero results.  -> rab.cap(curve)
-
-    Auto-imported preamble: rhinoscriptsyntax as rs, scriptcontext as sc, Rhino, System,
-    and `rab` — a concise helper library. PREFER rab for common elements:
-      rab.wall((0,0,0), (12000,0,0), height=3000, thickness=200)
-      rab.slab([(0,0),(30000,0),(30000,18000),(0,18000)], thickness=250, z=3600)
-      for pt in rab.grid((0,0), 4, 3, 8400, 8400): rab.column(pt, h=3600)
-      rab.extrude(points, height, z=0, layer_path=...)   # closed profile -> solid
-      rab.ids_on("Wall"), rab.bbox(ids), rab.move(ids, [dx,dy,dz]), rab.copy_to(ids, v)
-      rab.boolean_diff(a_id, b_id)   # validity-checked, raises with a useful hint
-      rab.layer("Building::Walls", color=[180,60,60]), rab.info()
-    Use undo_name to wrap in an undo record.
-
-    IMPORTANT — Rhino uses IronPython 2. Avoid these Python 3-isms:
-      - open(path, encoding='utf-8')  →  use io.open(path, encoding='utf-8')
-      - re.fullmatch(pat, s)          →  use re.match(pat + '$', s)
-      - from __future__ import annotations  →  not supported, remove it
-      - f-strings                      →  use .format() or % formatting
-      - type hints (x: int = 0)        →  remove annotations
-    """
+    Preimported: rs/sc/Rhino/System/rab; rab.help(): signatures/units. No f-strings, type hints, future annotations, re.fullmatch, open(encoding=); use io.open. Traps: open periodic curves -> rab.periodic_curve; inverted booleans -> rab.orient/boolean_diff; silent cap failures -> rab.cap. undo_name: undo record."""
+    # Run arbitrary Python inside Rhino. Powerful escape hatch — prefer structured tools.
+    #
+    # START WITH `rab.help()` — it prints the whole helper API with signatures AND the
+    # document's unit system, so you never guess a name or a scale.
+    #
+    # KNOWN RHINOCOMMON TRAPS (these fail SILENTLY and produce plausible geometry —
+    # use the rab wrapper instead of the raw call):
+    #   - Curve.CreateInterpolatedCurve(pts, 3, ChordPeriodic) returns an OPEN,
+    #     non-periodic curve. Lofting it splits the skin at the seam.  -> rab.periodic_curve(pts)
+    #   - Lofted+capped Breps often come back with INWARD normals, and a boolean
+    #     difference against an inverted solid ADDS material (recesses become bulges).
+    #     AddBrep() re-orients on insert, so auditing the document afterwards shows
+    #     nothing wrong.  -> rab.orient(brep); rab.boolean_diff already checks this.
+    #   - Brep.CreatePlanarBreps needs an explicit System.Array[Curve]; a single Curve
+    #     silently returns zero results.  -> rab.cap(curve)
+    #
+    # Auto-imported preamble: rhinoscriptsyntax as rs, scriptcontext as sc, Rhino, System,
+    # and `rab` — a concise helper library. PREFER rab for common elements:
+    #   rab.wall((0,0,0), (12000,0,0), height=3000, thickness=200)
+    #   rab.slab([(0,0),(30000,0),(30000,18000),(0,18000)], thickness=250, z=3600)
+    #   for pt in rab.grid((0,0), 4, 3, 8400, 8400): rab.column(pt, h=3600)
+    #   rab.extrude(points, height, z=0, layer_path=...)   # closed profile -> solid
+    #   rab.ids_on("Wall"), rab.bbox(ids), rab.move(ids, [dx,dy,dz]), rab.copy_to(ids, v)
+    #   rab.boolean_diff(a_id, b_id)   # validity-checked, raises with a useful hint
+    #   rab.layer("Building::Walls", color=[180,60,60]), rab.info()
+    # Use undo_name to wrap in an undo record.
+    #
+    # IMPORTANT — Rhino uses IronPython 2. Avoid these Python 3-isms:
+    #   - open(path, encoding='utf-8')  →  use io.open(path, encoding='utf-8')
+    #   - re.fullmatch(pat, s)          →  use re.match(pat + '$', s)
+    #   - from __future__ import annotations  →  not supported, remove it
+    #   - f-strings                      →  use .format() or % formatting
+    #   - type hints (x: int = 0)        →  remove annotations
     data = params.model_dump(exclude_none=True, by_alias=False)
     # Normalize alias: if 'script' came through, map to 'code' for C#
     if "script" in data and "code" not in data:
@@ -2733,13 +2857,16 @@ async def run_python(params: ScriptInput) -> dict:
 
 @_tool(name="execute_python3", annotations=WR)
 async def execute_python3(params: Python3Input, ctx: Context = None) -> dict:
-    """Run CPython 3 inside Rhino through the plugin's in-process Script Editor runner.
+    """Run CPython 3 inside Rhino; use execute_script for IronPython/rab.
 
-    engine="auto" prefers in-process when advertised, otherwise uses the rhinocode
-    CLI (Rhino 8.11+). "inprocess" requires the updated plugin; "rhinocode" forces
-    the CLI. Requires Developer mode. Returns captured output and script errors.
-    A timeout or missing result may leave partial work; failures are never rerun.
-    """
+    Requires Developer mode. auto prefers inprocess, falling back to rhinocode (Rhino 8.11+); inprocess requires plugin support. Timeout/missing results may leave partial work; failures are never rerun.
+    Returns: captured output and script errors."""
+    # Run CPython 3 inside Rhino through the plugin's in-process Script Editor runner.
+    #
+    # engine="auto" prefers in-process when advertised, otherwise uses the rhinocode
+    # CLI (Rhino 8.11+). "inprocess" requires the updated plugin; "rhinocode" forces
+    # the CLI. Requires Developer mode. Returns captured output and script errors.
+    # A timeout or missing result may leave partial work; failures are never rerun.
     engine = "CPython 3 (in-process)" if params.engine == "inprocess" else "RhinoCode CPython 3"
 
     def finish(result: dict) -> dict:
@@ -2897,10 +3024,13 @@ async def undo(params: UndoInput) -> dict:
 
 @_tool(name="get_log", annotations=RO)
 async def get_log(params: LogInput) -> dict:
-    """Fetch recent bridge log entries for debugging.
+    """Read recent bridge logs for debugging; errors_only filters errors/warnings.
 
-    limit: max entries to return (default 50, alias: count).
-    errors_only: True filters to errors/warnings only."""
+    limit also accepts alias count."""
+    # Fetch recent bridge log entries for debugging.
+    #
+    # limit: max entries to return (default 50, alias: count).
+    # errors_only: True filters to errors/warnings only.
     return await _exec_simple("get_log", params.model_dump(by_alias=True))
 
 
@@ -2908,14 +3038,15 @@ async def get_log(params: LogInput) -> dict:
 
 @_tool(name="set_layer_material", annotations=WI)
 async def set_layer_material(params: LayerMaterialInput) -> dict:
-    """Set PBR material properties on a layer - color, roughness, metallic, opacity, emission.
-
-    Updates both the layer display color and the render material (Rendered/Arctic/Raytraced).
-
-    Examples:
-        set_layer_material(layer="Wall", color=[220, 210, 195], roughness=0.8)
-        set_layer_material(layer="Glass", color=[180, 220, 255], opacity=0.2, roughness=0.05)
-        set_layer_material(layer="Core::Walls", color=[80, 80, 80], metallic=0.0, roughness=0.9)"""
+    """Update layer display color and render PBR material; use set_pbr_material for texture maps."""
+    # Set PBR material properties on a layer - color, roughness, metallic, opacity, emission.
+    #
+    # Updates both the layer display color and the render material (Rendered/Arctic/Raytraced).
+    #
+    # Examples:
+    #     set_layer_material(layer="Wall", color=[220, 210, 195], roughness=0.8)
+    #     set_layer_material(layer="Glass", color=[180, 220, 255], opacity=0.2, roughness=0.05)
+    #     set_layer_material(layer="Core::Walls", color=[80, 80, 80], metallic=0.0, roughness=0.9)
     return await _exec_simple("set_layer_material", params.model_dump(exclude_none=True))
 
 
@@ -2923,17 +3054,21 @@ async def set_layer_material(params: LayerMaterialInput) -> dict:
 
 @_tool(name="run_command", annotations=WR)
 async def run_command(params: RunCommandInput) -> dict:
-    """Execute any Rhino command string via RhinoApp.RunScript.
+    """Run a Rhino command string when no structured tool covers it; use execute_script for Python and better output capture.
 
-    Escape hatch for commands not covered by structured tools. Tracks newly created objects
-    and captures command-line output (including print() from RunPythonScript).
-    For full Python script execution with better output capture, use execute_script instead.
-    Prefer structured tools when available - run_command has no rollback guarantee.
-
-    Examples:
-        run_command(command="_Contour _SelAll _Enter 0,0,0 0,0,1 3000")
-        run_command(command="_FilletEdge _SelId <guid> _Enter 50")
-        run_command(command="_Make2D _SelAll _Enter")"""
+    No rollback guarantee.
+    Returns: new object IDs and command-line output."""
+    # Execute any Rhino command string via RhinoApp.RunScript.
+    #
+    # Escape hatch for commands not covered by structured tools. Tracks newly created objects
+    # and captures command-line output (including print() from RunPythonScript).
+    # For full Python script execution with better output capture, use execute_script instead.
+    # Prefer structured tools when available - run_command has no rollback guarantee.
+    #
+    # Examples:
+    #     run_command(command="_Contour _SelAll _Enter 0,0,0 0,0,1 3000")
+    #     run_command(command="_FilletEdge _SelId <guid> _Enter 50")
+    #     run_command(command="_Make2D _SelAll _Enter")
     return await _exec_simple("run_command", params.model_dump())
 
 
@@ -2947,7 +3082,10 @@ async def run_command(params: RunCommandInput) -> dict:
 
 @_tool(name="create_section", annotations=WR)
 async def create_section(label: str = "", start_x: Optional[float] = None, start_y: Optional[float] = None, start_z: Optional[float] = None, end_x: Optional[float] = None, end_y: Optional[float] = None, end_z: Optional[float] = None, view_side: str = "left") -> dict:
-    """Create an architectural section line with arrowheads on a dedicated layer. The model will place a default section line at the model center — reposition it and call cut_section when satisfied."""
+    """Create a persistent section line with arrowheads; use section_preview for temporary inspection.
+
+    Default line is at model center: reposition it, then cut_section."""
+    # Create an architectural section line with arrowheads on a dedicated layer. The model will place a default section line at the model center — reposition it and call cut_section when satisfied.
     # The plugin treats every value other than case-insensitive right as left.
     problems = []
     coordinates = dict(start_x=start_x, start_y=start_y, start_z=start_z, end_x=end_x, end_y=end_y, end_z=end_z)
@@ -3026,7 +3164,10 @@ async def remove_section(label: str) -> dict:
 
 @_tool(name="create_display_mode", annotations=WR)
 async def create_display_mode(name: str, preset: str = "", base_mode: str = "", background_color: str = "", edge_color: str = "", edge_thickness: Optional[int] = None, silhouette_thickness: Optional[int] = None, show_edges: Optional[bool] = None, show_silhouettes: Optional[bool] = None, shading_enabled: Optional[bool] = None) -> dict:
-    """Create a custom Rhino display mode for illustration. Presets: diagram, technical, blueprint, sketch, axonometric, atmospheric, monochrome, cutaway."""
+    """Create an illustration display mode; use set_display_mode to switch existing modes.
+
+    Presets: diagram, technical, blueprint, sketch, axonometric, atmospheric, monochrome, cutaway."""
+    # Create a custom Rhino display mode for illustration. Presets: diagram, technical, blueprint, sketch, axonometric, atmospheric, monochrome, cutaway.
     params = {"name": name}
     if preset: params["preset"] = preset
     if base_mode: params["base_mode"] = base_mode
@@ -3084,7 +3225,10 @@ async def capture_illustration(display_mode: str = "", width: int = 1600, height
 
 @_tool(name="search_materials", annotations=RO)
 async def search_materials(keyword: str, limit: int = 5) -> dict:
-    """Search AmbientCG for PBR materials matching keyword. Returns candidates with names, preview info, and real-world dimensions. Call download_material with a specific asset_id to proceed."""
+    """Search AmbientCG for PBR assets; pass a result asset_id to download_material.
+
+    Returns: candidates, previews and physical dimensions."""
+    # Search AmbientCG for PBR materials matching keyword. Returns candidates with names, preview info, and real-world dimensions. Call download_material with a specific asset_id to proceed.
     try:
         from rhino_architect.material_downloader import search_materials as _search
         results = _search(keyword, limit)
@@ -3095,14 +3239,15 @@ async def search_materials(keyword: str, limit: int = 5) -> dict:
 
 @_tool(name="download_material", annotations=WR)
 async def download_material(asset_id: str, layer_name: str, resolution: str = "2K", confirmed: bool = False) -> dict:
-    """
-    Download and apply a PBR material from AmbientCG to a Rhino layer.
-    IMPORTANT: First call with confirmed=False to get a preview of what will be downloaded.
-    Only call with confirmed=True after the user has explicitly approved.
-    asset_id: from search_materials results.
-    layer_name: Rhino layer to assign the material to.
-    resolution: '1K', '2K', or '4K'.
-    """
+    """Download an AmbientCG PBR asset and apply it to a layer.
+
+    First call confirmed=false for a preview; call confirmed=true only after explicit user approval. asset_id comes from search_materials; resolution: 1K/2K/4K."""
+    # Download and apply a PBR material from AmbientCG to a Rhino layer.
+    # IMPORTANT: First call with confirmed=False to get a preview of what will be downloaded.
+    # Only call with confirmed=True after the user has explicitly approved.
+    # asset_id: from search_materials results.
+    # layer_name: Rhino layer to assign the material to.
+    # resolution: '1K', '2K', or '4K'.
     try:
         from rhino_architect.material_downloader import get_material_info, download_material as _download, compute_uv_repeat
         info = get_material_info(asset_id)
@@ -3183,13 +3328,15 @@ async def get_material(layer_name: str = "", material_index: Optional[int] = Non
 
 @_tool(name="import_dwg", annotations=WR)
 async def import_dwg(file_path: str) -> dict:
-    """Import a DWG or DXF file into Rhino using the native importer (100% accurate, no AI interpretation). Post-processes imported geometry."""
+    """Import DWG/DXF using the native importer and post-process geometry; use trace_pdf for PDF drawings."""
+    # Import a DWG or DXF file into Rhino using the native importer (100% accurate, no AI interpretation). Post-processes imported geometry.
     return await _exec_simple("import_dwg", {"file_path": file_path})
 
 
 @_tool(name="calibrate_scale", annotations=WR)
 async def calibrate_scale(point1_x: float, point1_y: float, point1_z: float, point2_x: float, point2_y: float, point2_z: float, known_distance: float, unit: str = "mm") -> dict:
-    """Calibrate model scale by specifying two points and their known real-world distance. Rescales all geometry to match. Use after importing or tracing files that may be at wrong scale."""
+    """Rescale all geometry from two points and their known real-world distance; use after import/tracing when scale is wrong."""
+    # Calibrate model scale by specifying two points and their known real-world distance. Rescales all geometry to match. Use after importing or tracing files that may be at wrong scale.
     return await _exec_simple("calibrate_scale", {
         "point1": {"x": point1_x, "y": point1_y, "z": point1_z},
         "point2": {"x": point2_x, "y": point2_y, "z": point2_z},
@@ -3204,14 +3351,17 @@ async def calibrate_scale(point1_x: float, point1_y: float, point1_z: float, poi
 
 @_tool(name="get_pdf_info", annotations=RO)
 async def get_pdf_info(pdf_path: str) -> dict:
-    """Inspect a PDF file: page count, page sizes in mm, vector/text content flag.
+    """Inspect PDF pages before trace_pdf to choose a page and check vector versus scanned content.
 
-    Call this before trace_pdf to choose the right page number and confirm
-    the file is a vector drawing (not a scanned raster).
-
-    Args:
-        pdf_path: Absolute path to the PDF file.
-    """
+    pdf_path must be absolute.
+    Returns: page count, sizes in mm and vector/text flags."""
+    # Inspect a PDF file: page count, page sizes in mm, vector/text content flag.
+    #
+    # Call this before trace_pdf to choose the right page number and confirm
+    # the file is a vector drawing (not a scanned raster).
+    #
+    # Args:
+    #     pdf_path: Absolute path to the PDF file.
     try:
         from rhino_architect.pdf_tracer import get_pdf_info as _info
         return await asyncio.to_thread(_info, pdf_path)
@@ -3221,12 +3371,14 @@ async def get_pdf_info(pdf_path: str) -> dict:
 
 @_tool(name="preview_pdf_page", annotations=RO)
 async def preview_pdf_page(pdf_path: str, page_number: int = 0) -> Any:
-    """Render a PDF page as a base64 PNG thumbnail for previewing before tracing.
+    """Preview a PDF page as a PNG image before tracing.
 
-    Args:
-        pdf_path: Absolute path to the PDF file.
-        page_number: 0-indexed page number (default 0).
-    """
+    pdf_path must be absolute; page_number is zero-indexed. as_json returns base64 metadata."""
+    # Render a PDF page as a base64 PNG thumbnail for previewing before tracing.
+    #
+    # Args:
+    #     pdf_path: Absolute path to the PDF file.
+    #     page_number: 0-indexed page number (default 0).
     try:
         from rhino_architect.pdf_tracer import render_page_preview
         b64 = await asyncio.to_thread(render_page_preview, pdf_path, page_number)
@@ -3243,7 +3395,8 @@ async def preview_pdf_page(pdf_path: str, page_number: int = 0) -> Any:
 
 @_tool(name="preview_pdf_page_json", annotations=RO)
 async def preview_pdf_page_json(pdf_path: str, page_number: int = 0) -> dict:
-    """Render a PDF page and return base64 JSON metadata instead of MCP image content."""
+    """Preview a zero-indexed PDF page as base64 JSON metadata instead of image content; pdf_path must be absolute."""
+    # Render a PDF page and return base64 JSON metadata instead of MCP image content.
     try:
         from rhino_architect.pdf_tracer import render_page_preview
         b64 = await asyncio.to_thread(render_page_preview, pdf_path, page_number)
@@ -3268,28 +3421,30 @@ async def trace_pdf(
     merge_tolerance_px: float = 5.0,
     min_line_length_px: float = 10.0,
 ) -> dict:
-    """Trace a PDF drawing page and import the geometry into Rhino as curves, arcs, polylines and text.
+    """Trace PDF curves/arcs/polylines/text; import_dwg handles CAD.
 
-    Two-step process handled automatically:
-      1. Python CV pipeline (PyMuPDF + OpenCV) extracts geometry from the PDF.
-      2. C# TracingManager creates Rhino objects on organised layers.
-
-    Low-confidence detections go to a '{layer_prefix}::REVIEW' layer (shown in red)
-    so you can inspect and accept/reject them manually.
-
-    Requirements: pip install pymupdf opencv-python numpy
-
-    Args:
-        pdf_path: Absolute path to the PDF file.
-        page_number: 0-indexed page number (default 0).
-        dpi: Render resolution. 300 is good for most drawings; use 600 for fine detail.
-        model_unit: Target model unit ("mm", "cm", "m", "ft", "in"). Must match the Rhino document.
-        confidence_threshold: Elements below this confidence go to the REVIEW layer (0.0–1.0).
-        layer_prefix: Prefix for created layers (default "Traced").
-        z_elevation: Z height at which all geometry is placed.
-        merge_tolerance_px: Distance in pixels within which collinear segments are merged.
-        min_line_length_px: Ignore detected lines shorter than this (pixels).
-    """
+    Absolute pdf_path; 0-based page_number; model_unit (mm/cm/m/ft/in) must match document. Low confidence: red layer_prefix::REVIEW. dpi sets detail; *_px: pixels; z_elevation: model units. Requires pymupdf/opencv-python/numpy."""
+    # Trace a PDF drawing page and import the geometry into Rhino as curves, arcs, polylines and text.
+    #
+    # Two-step process handled automatically:
+    #   1. Python CV pipeline (PyMuPDF + OpenCV) extracts geometry from the PDF.
+    #   2. C# TracingManager creates Rhino objects on organised layers.
+    #
+    # Low-confidence detections go to a '{layer_prefix}::REVIEW' layer (shown in red)
+    # so you can inspect and accept/reject them manually.
+    #
+    # Requirements: pip install pymupdf opencv-python numpy
+    #
+    # Args:
+    #     pdf_path: Absolute path to the PDF file.
+    #     page_number: 0-indexed page number (default 0).
+    #     dpi: Render resolution. 300 is good for most drawings; use 600 for fine detail.
+    #     model_unit: Target model unit ("mm", "cm", "m", "ft", "in"). Must match the Rhino document.
+    #     confidence_threshold: Elements below this confidence go to the REVIEW layer (0.0–1.0).
+    #     layer_prefix: Prefix for created layers (default "Traced").
+    #     z_elevation: Z height at which all geometry is placed.
+    #     merge_tolerance_px: Distance in pixels within which collinear segments are merged.
+    #     min_line_length_px: Ignore detected lines shorter than this (pixels).
     try:
         from rhino_architect.pdf_tracer import trace_pdf as _trace
     except ImportError as e:
@@ -3352,21 +3507,21 @@ async def trace_pdf(
 
 @_tool(name="clear_trace_layers", annotations=DE)
 async def clear_trace_layers(layer_prefix: str = "Traced") -> dict:
-    """Delete all objects and layers created by a previous trace_pdf call.
-
-    Args:
-        layer_prefix: The prefix used when the layers were created (default "Traced").
-    """
+    """Delete all objects and layers with the prefix created by trace_pdf."""
+    # Delete all objects and layers created by a previous trace_pdf call.
+    #
+    # Args:
+    #     layer_prefix: The prefix used when the layers were created (default "Traced").
     return await _exec_simple("clear_trace_layers", {"layer_prefix": layer_prefix})
 
 
 @_tool(name="get_trace_layers", annotations=RO)
 async def get_trace_layers(layer_prefix: str = "Traced") -> dict:
-    """List all trace layers and their object counts.
-
-    Args:
-        layer_prefix: Layer prefix to search for (default "Traced").
-    """
+    """List traced layers and object counts for a layer prefix."""
+    # List all trace layers and their object counts.
+    #
+    # Args:
+    #     layer_prefix: Layer prefix to search for (default "Traced").
     return await _exec_simple("get_trace_layers", {"layer_prefix": layer_prefix})
 
 
@@ -3376,12 +3531,12 @@ async def get_trace_layers(layer_prefix: str = "Traced") -> dict:
 
 @_tool(name="set_design_brief", annotations=WR)
 async def set_design_brief(brief: str) -> dict:
-    """Store the project design brief inside the Rhino file (.3dm UserData).
-
-    Call this at the start of any significant design session. The brief persists
-    in the .3dm file and survives save/reload. Include: building type, program,
-    key constraints, structural approach, client requirements.
-    """
+    """Store the project brief in .3dm memory at session start; use add_design_rule for individual constraints."""
+    # Store the project design brief inside the Rhino file (.3dm UserData).
+    #
+    # Call this at the start of any significant design session. The brief persists
+    # in the .3dm file and survives save/reload. Include: building type, program,
+    # key constraints, structural approach, client requirements.
     return await _exec_simple("set_design_brief", {"brief": brief})
 
 
@@ -3393,56 +3548,64 @@ async def get_design_brief() -> dict:
 
 @_tool(name="tag_object", annotations=WR)
 async def tag_object(ids: list[str], tags: dict) -> dict:
-    """Write metadata tags to one or more Rhino objects (stored in UserDictionary, persists in .3dm).
+    """Persist object metadata in .3dm UserDictionary; use get_provenance for automatic creation context.
 
-    Useful tag keys:
-      ai_group    -- logical group name (e.g. 'tower_core_level_3')
-      ai_rule     -- regeneration rule (e.g. 'concrete 300mm, 8.4m bay')
-      ai_label    -- human-readable label
-      ai_relations -- JSON string: {"children": ["id1", "id2"], "parent": "id0"}
-    """
+    Conventional keys: ai_group, ai_rule, ai_label; ai_relations is a JSON string with children IDs and parent ID."""
+    # Write metadata tags to one or more Rhino objects (stored in UserDictionary, persists in .3dm).
+    #
+    # Useful tag keys:
+    #   ai_group    -- logical group name (e.g. 'tower_core_level_3')
+    #   ai_rule     -- regeneration rule (e.g. 'concrete 300mm, 8.4m bay')
+    #   ai_label    -- human-readable label
+    #   ai_relations -- JSON string: {"children": ["id1", "id2"], "parent": "id0"}
     return await _exec_simple("tag_object", {"ids": ids, "tags": tags})
 
 
 @_tool(name="get_provenance", annotations=RO)
 async def get_provenance(id: str) -> dict:
-    """Get the full creation context (provenance) for a Rhino object.
+    """Read automatic creation context for an AI-created object.
 
-    Returns: which tool created it, with what parameters, in which session.
-    Answers: 'why does this object exist?' and 'how was it created?'
-    All AI-created objects are auto-tagged at creation time.
-    """
+    Returns: creating tool, parameters and session."""
+    # Get the full creation context (provenance) for a Rhino object.
+    #
+    # Returns: which tool created it, with what parameters, in which session.
+    # Answers: 'why does this object exist?' and 'how was it created?'
+    # All AI-created objects are auto-tagged at creation time.
     return await _exec_simple("get_provenance", {"id": id})
 
 
 @_tool(name="search_memory", annotations=RO)
 async def search_memory(query: str) -> dict:
-    """Search the design memory for objects, rules, groups, and sessions matching a keyword.
+    """Search project brief, sessions, groups and object tags by keyword.
 
-    Searches across: design brief, session logs, named groups, and all object tags.
-    Returns matching results with source and context (max 50 hits).
-    Example queries: 'tower core', 'concrete 300mm', 'facade A', 'level 3 columns'.
-    """
+    Returns: up to 50 hits with source/context."""
+    # Search the design memory for objects, rules, groups, and sessions matching a keyword.
+    #
+    # Searches across: design brief, session logs, named groups, and all object tags.
+    # Returns matching results with source and context (max 50 hits).
+    # Example queries: 'tower core', 'concrete 300mm', 'facade A', 'level 3 columns'.
     return await _exec_simple("search_memory", {"query": query})
 
 
 @_tool(name="get_related_objects", annotations=RO)
 async def get_related_objects(id: str, relation: str = "") -> dict:
-    """Get objects related to a given object via stored ai_relations tags.
+    """Read stored ai_relations for an object.
 
-    relation: 'parent', 'children', 'mirrors', 'group', or '' for all relations.
-    Example: get all windows that belong to a specific facade wall.
-    """
+    relation: parent/children/mirrors/group; empty returns all relations."""
+    # Get objects related to a given object via stored ai_relations tags.
+    #
+    # relation: 'parent', 'children', 'mirrors', 'group', or '' for all relations.
+    # Example: get all windows that belong to a specific facade wall.
     return await _exec_simple("get_related_objects", {"id": id, "relation": relation})
 
 
 @_tool(name="name_group", annotations=WR)
 async def name_group(name: str, ids: list[str]) -> dict:
-    """Create or update a named group of objects stored in the Rhino file.
-
-    Named groups persist in the .3dm file. Use to label sets of objects:
-    'tower_core', 'north_facade', 'level_3_columns'. Retrieve with get_group.
-    """
+    """Create/update a named object group persisted in .3dm; retrieve members with get_group."""
+    # Create or update a named group of objects stored in the Rhino file.
+    #
+    # Named groups persist in the .3dm file. Use to label sets of objects:
+    # 'tower_core', 'north_facade', 'level_3_columns'. Retrieve with get_group.
     return await _exec_simple("name_group", {"name": name, "ids": ids})
 
 
@@ -3460,24 +3623,24 @@ async def get_all_groups() -> dict:
 
 @_tool(name="add_design_rule", annotations=WR)
 async def add_design_rule(rule: str) -> dict:
-    """Add a global design rule to the project memory (persists in .3dm file).
-
-    Rules guide future generation decisions. Examples:
-      'bay spacing must be 8400mm'
-      'concrete walls 300mm thick'
-      'floor-to-floor height 3500mm'
-      'no windows below 900mm sill height'
-    """
+    """Persist a global design constraint in .3dm memory; use set_design_brief for the overall program."""
+    # Add a global design rule to the project memory (persists in .3dm file).
+    #
+    # Rules guide future generation decisions. Examples:
+    #   'bay spacing must be 8400mm'
+    #   'concrete walls 300mm thick'
+    #   'floor-to-floor height 3500mm'
+    #   'no windows below 900mm sill height'
     return await _exec_simple("add_design_rule", {"rule": rule})
 
 
 @_tool(name="log_session", annotations=WR)
 async def log_session(summary: str) -> dict:
-    """Log a summary of the current AI session to the project memory (persists in .3dm).
-
-    Call at the end of a work session with a brief description of what was done.
-    Logs persist in the .3dm file and provide context for future sessions.
-    """
+    """Persist a session summary in .3dm memory for future sessions."""
+    # Log a summary of the current AI session to the project memory (persists in .3dm).
+    #
+    # Call at the end of a work session with a brief description of what was done.
+    # Logs persist in the .3dm file and provide context for future sessions.
     return await _exec_simple("log_session", {"summary": summary})
 
 
@@ -3487,26 +3650,31 @@ async def log_session(summary: str) -> dict:
 
 @_tool(name="get_scene_diff", annotations=RO)
 async def get_scene_diff(from_version: int) -> dict:
-    """Get what changed in the Rhino scene since a specific version number.
+    """Read incremental changes since a tracker version instead of querying the full scene.
 
-    Returns arrays of added, deleted, and modified object refs.
-    Use at the start of every session to catch up cheaply instead of
-    re-querying the full scene. Get current version from ping or get_tracker_version.
-
-    WHEN TO USE: much faster than get_scene_summary on large models --
-    only returns what changed, not everything.
-    """
+    Get current version from ping/get_tracker_version.
+    Returns: added, deleted and modified object refs."""
+    # Get what changed in the Rhino scene since a specific version number.
+    #
+    # Returns arrays of added, deleted, and modified object refs.
+    # Use at the start of every session to catch up cheaply instead of
+    # re-querying the full scene. Get current version from ping or get_tracker_version.
+    #
+    # WHEN TO USE: much faster than get_scene_summary on large models --
+    # only returns what changed, not everything.
     return await _exec_simple("get_scene_diff", {"from_version": from_version})
 
 
 @_tool(name="get_change_log", annotations=RO)
 async def get_change_log(limit: int = 50, since_version: int = 0) -> dict:
-    """Get the chronological log of recent scene change events.
+    """Read chronological scene events for auditing instead of the net get_scene_diff.
 
-    Returns change events (added/deleted/modified) with timestamps and version numbers.
-    Useful for understanding the sequence of recent edits or auditing a session.
-    Max limit: 200 events.
-    """
+    Returns: added/deleted/modified events, timestamps and versions (max 200)."""
+    # Get the chronological log of recent scene change events.
+    #
+    # Returns change events (added/deleted/modified) with timestamps and version numbers.
+    # Useful for understanding the sequence of recent edits or auditing a session.
+    # Max limit: 200 events.
     return await _exec_simple("get_change_log", {
         "limit": limit, "since_version": since_version
     })
@@ -3514,11 +3682,11 @@ async def get_change_log(limit: int = 50, since_version: int = 0) -> dict:
 
 @_tool(name="get_tracker_version", annotations=RO)
 async def get_tracker_version() -> dict:
-    """Get the current change tracker version number.
-
-    Workflow: store this version, do work or wait for user edits,
-    then call get_scene_diff(from_version=stored_version) to see what changed.
-    """
+    """Read the current tracker version for a later get_scene_diff(from_version=...)."""
+    # Get the current change tracker version number.
+    #
+    # Workflow: store this version, do work or wait for user edits,
+    # then call get_scene_diff(from_version=stored_version) to see what changed.
     return await _exec_simple("get_tracker_version", {})
 
 
@@ -3528,76 +3696,88 @@ async def get_tracker_version() -> dict:
 
 @_tool(name="analyze_architecture", annotations=RO)
 async def analyze_architecture() -> dict:
-    """Run a full semantic analysis of the Rhino scene.
+    """Classify scene elements and detect floor levels/grid; use get_building_systems for grouped objects.
 
-    Classifies all geometry into architectural types: walls, slabs, columns,
-    cores, facade panels, openings, stairs, massing. Detects floor levels by
-    clustering Z-positions of flat geometry. Detects structural grid from
-    column centroid positions.
-
-    Returns: level count, system breakdown (counts + IDs), detected grid spacing,
-    unclassified geometry ratio.
-
-    Result is CACHED against scene_version -- calling twice costs almost nothing
-    if the scene has not changed. Force refresh by modifying the scene.
-    """
+    Cached by scene_version.
+    Returns: levels, system counts/IDs, grid spacing and unclassified ratio."""
+    # Run a full semantic analysis of the Rhino scene.
+    #
+    # Classifies all geometry into architectural types: walls, slabs, columns,
+    # cores, facade panels, openings, stairs, massing. Detects floor levels by
+    # clustering Z-positions of flat geometry. Detects structural grid from
+    # column centroid positions.
+    #
+    # Returns: level count, system breakdown (counts + IDs), detected grid spacing,
+    # unclassified geometry ratio.
+    #
+    # Result is CACHED against scene_version -- calling twice costs almost nothing
+    # if the scene has not changed. Force refresh by modifying the scene.
     return await _exec_simple("analyze_architecture", {})
 
 
 @_tool(name="get_building_systems", annotations=RO)
 async def get_building_systems(system: str = "all") -> dict:
-    """Get objects grouped by architectural building system.
+    """Read objects grouped by architectural system after analyze_architecture.
 
-    system options:
-      'structure'   -- columns, slabs, cores
-      'envelope'    -- walls, facade panels
-      'openings'    -- windows, doors
-      'circulation' -- stairs, ramps
-      'all'         -- everything (default)
-
-    Each object includes: id, level index, layer, bounding box size [dx, dy, dz] in mm.
-    Call analyze_architecture first for an overview, then drill into systems.
-    """
+    system: structure (columns/slabs/cores), envelope (walls/facades), openings, circulation (stairs/ramps), all.
+    Returns: IDs, level index, layer and bbox dimensions in mm."""
+    # Get objects grouped by architectural building system.
+    #
+    # system options:
+    #   'structure'   -- columns, slabs, cores
+    #   'envelope'    -- walls, facade panels
+    #   'openings'    -- windows, doors
+    #   'circulation' -- stairs, ramps
+    #   'all'         -- everything (default)
+    #
+    # Each object includes: id, level index, layer, bounding box size [dx, dy, dz] in mm.
+    # Call analyze_architecture first for an overview, then drill into systems.
     return await _exec_simple("get_building_systems", {"system": system})
 
 
 @_tool(name="get_level_summary", annotations=RO)
 async def get_level_summary(level: int = -1) -> dict:
-    """Get a summary of one or all detected floor levels in the model.
+    """Summarize detected floors; use analyze_architecture for building-wide systems.
 
-    level: floor index (0 = ground floor), or -1 for all levels (default).
-    Returns per level: elevation (mm), object count, count by architectural type.
-    Levels are auto-detected by clustering the Z-positions of flat geometry.
-    """
+    level: 0=ground, -1=all.
+    Returns: elevation in mm, object count and counts by type."""
+    # Get a summary of one or all detected floor levels in the model.
+    #
+    # level: floor index (0 = ground floor), or -1 for all levels (default).
+    # Returns per level: elevation (mm), object count, count by architectural type.
+    # Levels are auto-detected by clustering the Z-positions of flat geometry.
     params = {"level": level} if level >= 0 else {}
     return await _exec_simple("get_level_summary", params)
 
 
 @_tool(name="detect_design_patterns", annotations=RO)
 async def detect_design_patterns() -> dict:
-    """Detect repeating design patterns in the Rhino model.
-
-    Finds:
-      - Structural grid: dominant X/Y spacing from column centroid positions
-      - Repeated modules: bounding-box sizes that appear 3+ times
-      - Level count and detected floor heights
-
-    Use before adding new elements to understand the existing design logic
-    (bay spacing, grid, typical element sizes) so you can match them.
-    """
+    """Detect grid spacing, repeated bbox modules (3+ occurrences), level count and floor heights before extending a design."""
+    # Detect repeating design patterns in the Rhino model.
+    #
+    # Finds:
+    #   - Structural grid: dominant X/Y spacing from column centroid positions
+    #   - Repeated modules: bounding-box sizes that appear 3+ times
+    #   - Level count and detected floor heights
+    #
+    # Use before adding new elements to understand the existing design logic
+    # (bay spacing, grid, typical element sizes) so you can match them.
     return await _exec_simple("detect_design_patterns", {})
 
 
 @_tool(name="find_unassigned_geometry", annotations=RO)
 async def find_unassigned_geometry(min_volume: float = 0.0) -> dict:
-    """Find geometry that couldn't be classified into any architectural system.
+    """Find geometry outside classified systems for review.
 
-    min_volume: minimum bounding box volume in mm^3 to filter tiny objects (default: 0 = all).
-    Returns objects with layer and bounding box size [dx, dy, dz].
-
-    Use to review orphaned geometry, decide what to do with it (tag it,
-    assign to a layer, delete it, or reclassify it).
-    """
+    min_volume filters bbox volume in mm^3.
+    Returns: objects, layers and bbox dimensions."""
+    # Find geometry that couldn't be classified into any architectural system.
+    #
+    # min_volume: minimum bounding box volume in mm^3 to filter tiny objects (default: 0 = all).
+    # Returns objects with layer and bounding box size [dx, dy, dz].
+    #
+    # Use to review orphaned geometry, decide what to do with it (tag it,
+    # assign to a layer, delete it, or reclassify it).
     return await _exec_simple("find_unassigned_geometry", {"min_volume": min_volume})
 
 
@@ -3607,20 +3787,23 @@ async def find_unassigned_geometry(min_volume: float = 0.0) -> dict:
 
 @_tool(name="batch_preview", annotations=RO)
 async def batch_preview(commands: list[dict]) -> dict:
-    """Validate a batch plan without executing any commands (dry run, zero mutations).
+    """Validate a planned batch without mutation before complex/destructive edits.
 
-    Checks each step:
-      - Is it a known command?
-      - Are $N reference paths ($1, $1.object_ids, $1.object_ids[0]) forward-reference-free?
-      - Are there destructive commands that need extra care?
-      - Which steps involve viewport captures (consider capture_at_end)?
-
-    Returns per-step status (valid/invalid/warning), estimated creates/deletes,
-    and all warnings. Completely safe to call at any time -- does NOT modify Rhino.
-
-    WHEN TO USE: before any complex or destructive batch, especially those with
-    many  chains or boolean operations.
-    """
+    Checks commands, backward $N references and capture/destruction warnings.
+    Returns: per-step validity, estimated creates/deletes and warnings."""
+    # Validate a batch plan without executing any commands (dry run, zero mutations).
+    #
+    # Checks each step:
+    #   - Is it a known command?
+    #   - Are $N reference paths ($1, $1.object_ids, $1.object_ids[0]) forward-reference-free?
+    #   - Are there destructive commands that need extra care?
+    #   - Which steps involve viewport captures (consider capture_at_end)?
+    #
+    # Returns per-step status (valid/invalid/warning), estimated creates/deletes,
+    # and all warnings. Completely safe to call at any time -- does NOT modify Rhino.
+    #
+    # WHEN TO USE: before any complex or destructive batch, especially those with
+    # many  chains or boolean operations.
     return await _exec_simple("batch_preview", {"commands": commands})
 
 
@@ -3630,30 +3813,30 @@ async def batch_preview(commands: list[dict]) -> dict:
 
 @_tool(name="set_state", annotations=WR)
 async def set_state(key: str, value: Any = None) -> dict:
-    """Store a value in the session scratchpad for later retrieval.
-
-    Use this to cache derived geometry data across calls — face centers, grid
-    points, reference coordinates, computed values. Avoids re-deriving the same
-    data in every execute_script call.
-
-    key: unique name (e.g. "iwan_face_centers", "plinth_corners")
-    value: any JSON-serializable data (number, string, array, object)
-
-    Example flow:
-        set_state(key="dome_center", value=[0, 0, 15000])
-        ... later ...
-        get_state(key="dome_center") → {"value": [0, 0, 15000]}
-    """
+    """Store JSON-serializable scratchpad data across calls; use design memory for .3dm persistence."""
+    # Store a value in the session scratchpad for later retrieval.
+    #
+    # Use this to cache derived geometry data across calls — face centers, grid
+    # points, reference coordinates, computed values. Avoids re-deriving the same
+    # data in every execute_script call.
+    #
+    # key: unique name (e.g. "iwan_face_centers", "plinth_corners")
+    # value: any JSON-serializable data (number, string, array, object)
+    #
+    # Example flow:
+    #     set_state(key="dome_center", value=[0, 0, 15000])
+    #     ... later ...
+    #     get_state(key="dome_center") → {"value": [0, 0, 15000]}
     return await _exec_simple("set_state", {"key": key, "value": value})
 
 
 @_tool(name="get_state", annotations=RO)
 async def get_state(key: str = "") -> dict:
-    """Retrieve a value from the session scratchpad.
-
-    key: the key to retrieve. If empty/omitted, returns a listing of all stored keys
-         with type info and value previews.
-    """
+    """Read scratchpad data by key; empty key lists all keys with types and previews."""
+    # Retrieve a value from the session scratchpad.
+    #
+    # key: the key to retrieve. If empty/omitted, returns a listing of all stored keys
+    #      with type info and value previews.
     params = {}
     if key:
         params["key"] = key
@@ -3662,10 +3845,10 @@ async def get_state(key: str = "") -> dict:
 
 @_tool(name="clear_state", annotations=WR)
 async def clear_state(key: str = "") -> dict:
-    """Remove one or all keys from the session scratchpad.
-
-    key: specific key to remove. If empty, clears ALL stored state.
-    """
+    """Remove scratchpad data by key; empty key deletes ALL stored state."""
+    # Remove one or all keys from the session scratchpad.
+    #
+    # key: specific key to remove. If empty, clears ALL stored state.
     params = {}
     if key:
         params["key"] = key
@@ -3674,67 +3857,84 @@ async def clear_state(key: str = "") -> dict:
 
 class SetPbrMaterialInput(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
-    layer: str = Field(description="Layer to assign the material to (created if missing)")
-    base_color: Any = Field(default=None, description="RGB array [r,g,b] (0-255) or hex string '#rrggbb'. Default: light gray")
-    roughness: float = Field(default=0.5, description="Surface roughness 0.0 (mirror) to 1.0 (matte)")
-    metallic: float = Field(default=0.0, description="Metalness 0.0 (dielectric) to 1.0 (metal)")
-    opacity: float = Field(default=1.0, description="Opacity 0.0 (transparent) to 1.0 (opaque)")
-    name: str = Field(default="", description="Material name. Default: PBR_{layer}")
-    texture_maps: dict | None = Field(default=None, description="Optional texture map file paths. Keys: albedo, roughness, normal, metallic, ao, displacement. Values: absolute file paths to image files.")
-    uv_repeat: float = Field(default=1.0, description="UV repeat factor for texture tiling. Use compute_uv_repeat() result for physically accurate sizing.")
+    # layer: Layer to assign the material to (created if missing)
+    layer: str = Field(description='Created if missing.')
+    # base_color: RGB array [r,g,b] (0-255) or hex string '#rrggbb'. Default: light gray
+    base_color: Any = Field(default=None, description='RGB 0-255/#rrggbb; null=light gray.')
+    # roughness: Surface roughness 0.0 (mirror) to 1.0 (matte)
+    roughness: float = Field(default=0.5, description='0=mirror, 1=matte.')
+    # metallic: Metalness 0.0 (dielectric) to 1.0 (metal)
+    metallic: float = Field(default=0.0, description='0=dielectric, 1=metal.')
+    # opacity: Opacity 0.0 (transparent) to 1.0 (opaque)
+    opacity: float = Field(default=1.0, description='0=transparent, 1=opaque.')
+    # name: Material name. Default: PBR_{layer}
+    name: str = Field(default="", description='Empty=PBR_{layer}.')
+    # texture_maps: Optional texture map file paths. Keys: albedo, roughness, normal, metallic, ao, displacement. Values: absolute file paths to image files.
+    texture_maps: dict | None = Field(default=None, description='albedo/roughness/normal/metallic/ao/displacement: absolute image paths.')
+    # uv_repeat: UV repeat factor for texture tiling. Use compute_uv_repeat() result for physically accurate sizing.
+    uv_repeat: float = Field(default=1.0, description='Texture repeats; compute_uv_repeat: physical sizing.')
 
 
 @_tool(name="set_pbr_material", annotations=WR)
 async def set_pbr_material(params: SetPbrMaterialInput) -> dict:
-    """Create a PBR material and assign it to a layer in one call.
-
-    Supports both solid colors AND texture maps (albedo, normal, roughness, metallic, ao, displacement).
-    For texture-based materials, pass texture_maps={"albedo": "/path/to/color.jpg", "normal": "/path/to/normal.jpg", ...}
-    along with uv_repeat for physically accurate tiling.
-
-    Replaces the ~12-line boilerplate of CreateBasicMaterial → SimulatedMaterial
-    → ToPhysicallyBased → set properties → Add → assign. One call does it all.
-
-    Common presets:
-        White marble:   base_color=[240,235,230], roughness=0.3, metallic=0.0
-        Sandstone:      base_color=[194,178,128], roughness=0.8, metallic=0.0
-        Polished metal: base_color=[180,180,190], roughness=0.1, metallic=0.9
-        Glass:          base_color=[200,220,255], roughness=0.05, metallic=0.0, opacity=0.3
-        Concrete:       base_color=[170,170,170], roughness=0.9, metallic=0.0
-        Dark wood:      base_color=[101,67,33],   roughness=0.6, metallic=0.0
-        Red brick:      base_color=[178,34,34],   roughness=0.85, metallic=0.0
-        Gold leaf:      base_color=[255,215,0],   roughness=0.2, metallic=1.0
-    """
+    """Assign layer PBR/textures; download_material: AmbientCG assets."""
+    # Create a PBR material and assign it to a layer in one call.
+    #
+    # Supports both solid colors AND texture maps (albedo, normal, roughness, metallic, ao, displacement).
+    # For texture-based materials, pass texture_maps={"albedo": "/path/to/color.jpg", "normal": "/path/to/normal.jpg", ...}
+    # along with uv_repeat for physically accurate tiling.
+    #
+    # Replaces the ~12-line boilerplate of CreateBasicMaterial → SimulatedMaterial
+    # → ToPhysicallyBased → set properties → Add → assign. One call does it all.
+    #
+    # Common presets:
+    #     White marble:   base_color=[240,235,230], roughness=0.3, metallic=0.0
+    #     Sandstone:      base_color=[194,178,128], roughness=0.8, metallic=0.0
+    #     Polished metal: base_color=[180,180,190], roughness=0.1, metallic=0.9
+    #     Glass:          base_color=[200,220,255], roughness=0.05, metallic=0.0, opacity=0.3
+    #     Concrete:       base_color=[170,170,170], roughness=0.9, metallic=0.0
+    #     Dark wood:      base_color=[101,67,33],   roughness=0.6, metallic=0.0
+    #     Red brick:      base_color=[178,34,34],   roughness=0.85, metallic=0.0
+    #     Gold leaf:      base_color=[255,215,0],   roughness=0.2, metallic=1.0
     return await _exec_simple("set_pbr_material", params.model_dump(exclude_none=True))
 
 
 class RevolveProfileInput(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
-    points: list[list[float]] = Field(description="Profile points as [[x,y,z], ...]. Min 2 points. The profile is revolved around the axis.")
-    axis_start: list[float] = Field(description="Axis start point [x,y,z]")
-    axis_end: list[float] = Field(description="Axis end point [x,y,z]")
-    angle_degrees: float = Field(default=360.0, description="Sweep angle in degrees (360 = full revolution)")
-    cap: bool = Field(default=True, description="Cap the ends to create a closed solid")
-    layer: str = Field(default="", description="Target layer (created if missing)")
-    curve_degree: int = Field(default=3, description="Profile curve degree: 1=polyline, 3=smooth cubic")
+    # points: Profile points as [[x,y,z], ...]. Min 2 points. The profile is revolved around the axis.
+    points: list[list[float]] = Field(description='At least two [x,y,z] profile points.')
+    # axis_start: Axis start point [x,y,z]
+    axis_start: list[float] = Field()
+    # axis_end: Axis end point [x,y,z]
+    axis_end: list[float] = Field(description='[x,y,z], distinct from axis_start.')
+    # angle_degrees: Sweep angle in degrees (360 = full revolution)
+    angle_degrees: float = Field(default=360.0, description='Sweep angle; 360 is full revolution.')
+    # cap: Cap the ends to create a closed solid
+    cap: bool = Field(default=True)
+    # layer: Target layer (created if missing)
+    layer: str = Field(default="", description='Created if missing.')
+    # curve_degree: Profile curve degree: 1=polyline, 3=smooth cubic
+    curve_degree: int = Field(default=3, description='1=polyline, 3=smooth cubic.')
 
 
 @_tool(name="revolve_profile", annotations=WR)
 async def revolve_profile(params: RevolveProfileInput) -> dict:
-    """Revolve a 2D profile around an axis to create a solid of revolution.
+    """Revolve profile points around an axis for domes or other turned solids.
 
-    Covers domes, minarets, columns, finials, vases, balusters, chhatri caps,
-    and any lathe-turned architectural element.
-
-    The profile points define the cross-section. The axis defines what the
-    profile rotates around. Points should be in the plane containing the axis.
-
-    Example — onion dome:
-        revolve_profile(
-            points=[[0,0,0], [3000,0,2000], [2000,0,6000], [500,0,8000], [0,0,8500]],
-            axis_start=[0,0,0], axis_end=[0,0,8500],
-            layer="Dome")
-    """
+    Points must lie in the plane containing the axis. Coordinates use model units."""
+    # Revolve a 2D profile around an axis to create a solid of revolution.
+    #
+    # Covers domes, minarets, columns, finials, vases, balusters, chhatri caps,
+    # and any lathe-turned architectural element.
+    #
+    # The profile points define the cross-section. The axis defines what the
+    # profile rotates around. Points should be in the plane containing the axis.
+    #
+    # Example — onion dome:
+    #     revolve_profile(
+    #         points=[[0,0,0], [3000,0,2000], [2000,0,6000], [500,0,8000], [0,0,8500]],
+    #         axis_start=[0,0,0], axis_end=[0,0,8500],
+    #         layer="Dome")
     problems = V.vector(params.axis_start, "axis_start") + V.vector(params.axis_end, "axis_end")
     if params.axis_start == params.axis_end:
         problems.append(V.problem("axis_end", "zero-length axis", "Supply distinct axis_start and axis_end."))
@@ -3751,32 +3951,38 @@ async def revolve_profile(params: RevolveProfileInput) -> dict:
 
 
 class LayerEntry(BaseModel):
-    path: str = Field(description="Layer path using :: separator (e.g. 'Building::Walls::Exterior')")
-    color: Optional[list[int]] = Field(default=None, description="RGB color [r,g,b] for the leaf layer")
-    visible: Optional[bool] = Field(default=None, description="Layer visibility")
-    material: Optional[dict] = Field(default=None, description="PBR material dict: {base_color, roughness, metallic, opacity}")
+    # path: Layer path using :: separator (e.g. 'Building::Walls::Exterior')
+    path: str = Field(description='Parent::Child layer path.')
+    # color: RGB color [r,g,b] for the leaf layer
+    color: Optional[list[int]] = Field(default=None, description='Leaf RGB [0-255].')
+    # visible: Layer visibility
+    visible: Optional[bool] = Field(default=None)
+    # material: PBR material dict: {base_color, roughness, metallic, opacity}
+    material: Optional[dict] = Field(default=None, description='{base_color,roughness,metallic,opacity}.')
 
 
 @_tool(name="create_layer_tree", annotations=WR)
 async def create_layer_tree(layers: list[dict]) -> dict:
-    """Create an entire layer hierarchy in one call.
+    """Create/reuse layer hierarchy; create_layer handles one layer.
 
-    Each entry specifies a full path (Parent::Child::Grandchild), optional color,
-    visibility, and PBR material. Intermediate layers are created automatically.
-    Existing layers are reused (not duplicated).
-
-    Example — typical building setup:
-        create_layer_tree(layers=[
-            {"path": "Site::Ground",      "color": [80,140,80]},
-            {"path": "Building::Walls",   "color": [180,60,60],  "material": {"base_color": [240,235,230], "roughness": 0.3}},
-            {"path": "Building::Slabs",   "color": [100,100,180]},
-            {"path": "Building::Columns", "color": [60,150,60]},
-            {"path": "Building::Roof",    "color": [140,80,140]},
-            {"path": "Landscape::Trees",  "color": [40,120,40]},
-        ])
-
-    Replaces 30+ individual create_layer calls at project startup.
-    """
+    Entries: {path:Parent::Child,color?:RGB,visible?,material?:{base_color,roughness,metallic,opacity}}. Creates intermediate layers."""
+    # Create an entire layer hierarchy in one call.
+    #
+    # Each entry specifies a full path (Parent::Child::Grandchild), optional color,
+    # visibility, and PBR material. Intermediate layers are created automatically.
+    # Existing layers are reused (not duplicated).
+    #
+    # Example — typical building setup:
+    #     create_layer_tree(layers=[
+    #         {"path": "Site::Ground",      "color": [80,140,80]},
+    #         {"path": "Building::Walls",   "color": [180,60,60],  "material": {"base_color": [240,235,230], "roughness": 0.3}},
+    #         {"path": "Building::Slabs",   "color": [100,100,180]},
+    #         {"path": "Building::Columns", "color": [60,150,60]},
+    #         {"path": "Building::Roof",    "color": [140,80,140]},
+    #         {"path": "Landscape::Trees",  "color": [40,120,40]},
+    #     ])
+    #
+    # Replaces 30+ individual create_layer calls at project startup.
     problems = []
     if not layers:
         problems.append(V.problem("layers", "empty hierarchy", "Supply at least one layer entry."))
@@ -3798,15 +4004,17 @@ async def thumbnail(
     wireframe: bool = False,
     as_json: bool = False,
 ) -> Any:
-    """Capture a viewport thumbnail for design QA. Returns base64 JPEG.
+    """Capture a small shaded JPEG for quick QA; use capture_viewport for framing controls.
 
-    Default mode is Shaded (wireframe=False) at 480x360 for readable design checks.
-    Set wireframe=True for fastest capture (<1s) at the cost of visual detail.
-    Set as_json=True to get the JSON/base64 payload instead of MCP image content.
-
-    Returns image_base64, camera info, and visible object count.
-    Call this after major modeling steps to verify geometry, materials, and layout.
-    """
+    wireframe=true trades detail for speed; as_json returns image_base64, camera info and visible count instead of image content."""
+    # Capture a viewport thumbnail for design QA. Returns base64 JPEG.
+    #
+    # Default mode is Shaded (wireframe=False) at 480x360 for readable design checks.
+    # Set wireframe=True for fastest capture (<1s) at the cost of visual detail.
+    # Set as_json=True to get the JSON/base64 payload instead of MCP image content.
+    #
+    # Returns image_base64, camera info, and visible object count.
+    # Call this after major modeling steps to verify geometry, materials, and layout.
     result = await _exec_simple("thumbnail", {
         "width": width, "height": height,
         "quality": quality, "wireframe": wireframe,
@@ -3838,12 +4046,9 @@ async def export_objects(
     path: str = "",
     object_ids: Optional[list[str]] = None,
 ) -> dict:
-    """Export geometry to a file. Supports STL, OBJ, STEP, IGES, 3DM.
+    """Export stl/obj/step/iges/3dm geometry.
 
-    format: output format (stl, obj, step, iges, 3dm)
-    path: output file path. If empty, saves to temp directory.
-    object_ids: specific objects to export. If empty, exports all visible geometry.
-    """
+    Empty path uses temp directory; empty object_ids exports all visible geometry."""
     params = {"format": format}
     if path:
         params["path"] = path
@@ -3854,14 +4059,14 @@ async def export_objects(
 
 @_tool(name="save_checkpoint", annotations=WR)
 async def save_checkpoint(name: str) -> dict:
-    """Save the current model state as a named checkpoint.
-
-    Use before risky operations (complex booleans, major redesigns) so you
-    can restore_checkpoint if things go wrong. Much faster than manual undo
-    through dozens of steps.
-
-    name: descriptive name like "before_roof", "clean_massing", "final_columns"
-    """
+    """Save a named model checkpoint before risky edits; restore_checkpoint replaces the current model with it."""
+    # Save the current model state as a named checkpoint.
+    #
+    # Use before risky operations (complex booleans, major redesigns) so you
+    # can restore_checkpoint if things go wrong. Much faster than manual undo
+    # through dozens of steps.
+    #
+    # name: descriptive name like "before_roof", "clean_massing", "final_columns"
     return await _exec_simple("save_checkpoint", {"name": name})
 
 
@@ -3872,18 +4077,20 @@ async def restore_checkpoint(
     ctx: Context = None,
     gate: Annotated[ElicitationResult[_Confirmation], Resolve(_restore_gate)] = None,
 ) -> dict:
-    """Restore the model to a previously saved checkpoint.
+    """Restore a saved checkpoint, discarding ALL current geometry/work since that checkpoint.
 
-    WARNING: This replaces all current geometry with the checkpoint state.
-    Save a new checkpoint first if you want to preserve current work.
-    The user must agree first. If the client can ask them, it does; status
-    'cancelled' means they said no - do not retry, ask them in chat. If it cannot,
-    the first call returns 'needs_confirmation' with the current object count:
-    re-call with confirm=true only if the user asked for this restore.
-
-    name: checkpoint name (from save_checkpoint)
-    confirm: set true only after needs_confirmation, and only if the user wants it
-    """
+    Save a new checkpoint first to preserve current work. User agreement is required; elicitation asks directly and confirm=true cannot bypass it. Otherwise needs_confirmation returns current object count: re-call with confirm=true only if the user requested this restore. cancelled means declined: do not retry; ask in chat."""
+    # Restore the model to a previously saved checkpoint.
+    #
+    # WARNING: This replaces all current geometry with the checkpoint state.
+    # Save a new checkpoint first if you want to preserve current work.
+    # The user must agree first. If the client can ask them, it does; status
+    # 'cancelled' means they said no - do not retry, ask them in chat. If it cannot,
+    # the first call returns 'needs_confirmation' with the current object count:
+    # re-call with confirm=true only if the user asked for this restore.
+    #
+    # name: checkpoint name (from save_checkpoint)
+    # confirm: set true only after needs_confirmation, and only if the user wants it
     may_run, verdict, response = _decide(gate)
     if not may_run:
         if response is not None:
@@ -3911,7 +4118,8 @@ async def list_checkpoints() -> dict:
 
 class OperationIdInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    request_id: str = Field(..., description="The request_id reported in a timeout message.")
+    # request_id: The request_id reported in a timeout message.
+    request_id: str = Field(..., description='From timeout response.')
 
 
 _SELFTEST_SCRIPT = """
@@ -3940,12 +4148,15 @@ class SelfTestInput(BaseModel):
 
 @_tool(name="run_selftest", annotations=WR)
 async def run_selftest(params: Optional[SelfTestInput] = None) -> dict:
-    """End-to-end health check: build ~10 objects, assert them, capture, and time it.
+    """Check stack: build ~10 objects, assert geometry/dimensions, capture; ping checks connection.
 
-    Far more informative than ping - it proves scripting, the rab helpers (including
-    the YZ-plane opening path), selectors, assertions and capture all actually work
-    together, and reports how long each stage took on THIS machine and model. Run it
-    after an install or when something feels wrong."""
+    Uses _selftest layers; cleanup deletes them. Returns: stage health/timing, total time."""
+    # End-to-end health check: build ~10 objects, assert them, capture, and time it.
+    #
+    # Far more informative than ping - it proves scripting, the rab helpers (including
+    # the YZ-plane opening path), selectors, assertions and capture all actually work
+    # together, and reports how long each stage took on THIS machine and model. Run it
+    # after an install or when something feels wrong.
     params = params or SelfTestInput()
     stages: list[dict[str, Any]] = []
     overall_ok = True
@@ -4001,14 +4212,17 @@ async def run_selftest(params: Optional[SelfTestInput] = None) -> dict:
 
 @_tool(name="get_operation_result", annotations=RO)
 async def get_operation_result(params: OperationIdInput) -> dict:
-    """Fetch the result of a call that timed out client-side but kept running in Rhino.
+    """Retrieve a timed-out call; do not repeat its mutation.
 
-    A long script does NOT stop when the client gives up waiting - it finishes, and its
-    output and created ids land in the plugin's replay cache. This retrieves them, so a
-    timeout stops being "did that run or not?".
-
-    state='completed' returns the original result, 'running' means poll again, 'unknown'
-    means it never arrived or has aged out of the cache."""
+    state: completed includes output/IDs; running means poll; unknown means never arrived or cache expired."""
+    # Fetch the result of a call that timed out client-side but kept running in Rhino.
+    #
+    # A long script does NOT stop when the client gives up waiting - it finishes, and its
+    # output and created ids land in the plugin's replay cache. This retrieves them, so a
+    # timeout stops being "did that run or not?".
+    #
+    # state='completed' returns the original result, 'running' means poll again, 'unknown'
+    # means it never arrived or has aged out of the cache.
     return await _exec_simple("get_operation_result", params.model_dump())
 
 
@@ -4020,13 +4234,15 @@ async def list_operations(params: Optional[Empty] = None) -> dict:
 
 @_tool(name="cancel_operation", annotations=WI)
 async def cancel_operation() -> dict:
-    """Cancel the most recent long-running mutating operation in Rhino.
+    """Cancel the most recent mutating operation at its next checkpoint.
 
-    Works while the operation is still executing (protocol 5 multiplexing lets
-    this tool run concurrently). The plugin stops at its next checkpoint -
-    batches stop at the next op boundary (atomic batches roll back), and
-    facade/floor generators return partial results flagged cancelled: true.
-    """
+    Batches stop at op boundaries (atomic rolls back); floor/facade generators may return partial results flagged cancelled."""
+    # Cancel the most recent long-running mutating operation in Rhino.
+    #
+    # Works while the operation is still executing (protocol 5 multiplexing lets
+    # this tool run concurrently). The plugin stops at its next checkpoint -
+    # batches stop at the next op boundary (atomic batches roll back), and
+    # facade/floor generators return partial results flagged cancelled: true.
     try:
         conn = await get_connection()
     except RhinoConnectionError as e:
@@ -4042,24 +4258,29 @@ async def cancel_operation() -> dict:
 
 @_tool(name="delete_checkpoint", annotations=DE)
 async def delete_checkpoint(name: str) -> dict:
-    """Delete a saved design checkpoint (registry entry + .3dm file).
+    """Delete a checkpoint registry entry AND its .3dm file.
 
-    Checkpoints persist across Rhino sessions (registry.json sidecar); auto-
-    checkpoints are capped at the 10 newest, but named ones live until deleted.
-    """
+    Named checkpoints persist until deleted; automatic ones retain only the 10 newest."""
+    # Delete a saved design checkpoint (registry entry + .3dm file).
+    #
+    # Checkpoints persist across Rhino sessions (registry.json sidecar); auto-
+    # checkpoints are capped at the 10 newest, but named ones live until deleted.
     return await _exec_simple("delete_checkpoint", {"name": name})
 
 
 @_tool(name="get_recovery_log", annotations=RO)
 async def get_recovery_log(limit: int = 50) -> dict:
-    """Read the write-ahead log of mutating commands (crash recovery).
+    """Read the mutating-command journal after a crash to compare unfinished work with query_scene before reissuing it.
 
-    Every mutating command is journaled BEFORE execution ('begin') and after
-    ('end' + status). After a Rhino crash or unexpected restart, read the tail
-    to see exactly what was in flight, then diff against query_scene to decide
-    what to re-issue. Falls back to the most recent session log if Rhino was
-    restarted since the last write.
-    """
+    Falls back to the latest session log.
+    Returns: begin/end entries and status."""
+    # Read the write-ahead log of mutating commands (crash recovery).
+    #
+    # Every mutating command is journaled BEFORE execution ('begin') and after
+    # ('end' + status). After a Rhino crash or unexpected restart, read the tail
+    # to see exactly what was in flight, then diff against query_scene to decide
+    # what to re-issue. Falls back to the most recent session log if Rhino was
+    # restarted since the last write.
     return await _exec_simple("get_recovery_log", {"limit": limit})
 
 
@@ -4070,8 +4291,8 @@ async def get_recovery_log(limit: int = 50) -> dict:
 # of profile - profiles only control which tools are ADVERTISED to the MCP
 # client, which is what costs context and dilutes tool selection.
 #
-#   lean     ~21 tools - small/local models (Ollama), minimal context
-#   standard ~65 tools - daily-driver surface for Claude/GPT class models (default)
+#   lean     22 tools - small/local models (Ollama), minimal context
+#   standard 71 tools - daily-driver surface for Claude/GPT class models (default)
 #   full     everything, including *_json twins and McNeel-compat aliases
 
 _LEAN_TOOLS: frozenset[str] = frozenset({
@@ -4084,22 +4305,20 @@ _LEAN_TOOLS: frozenset[str] = frozenset({
 
 _STANDARD_TOOLS: frozenset[str] = _LEAN_TOOLS | frozenset({
     # Architect intelligence
-    "derive_floors_from_mass", "create_core", "place_openings_on_facade",
-    "setup_arch_layers", "create_layer_tree",
+    "derive_floors_from_mass", "place_openings_on_facade", "create_layer_tree",
     # Semantic analysis & QA
     "analyze_architecture", "get_level_summary", "select_by_semantic",
     "detect_clashes", "validate_objects",
     # Intent validation + reusable code substrate (v4.10.1)
     "assert_geometry", "assert_dimensions", "find_unsupported", "section_preview",
-    "capture_elevations", "get_operation_result", "list_operations", "run_selftest",
+    "get_operation_result", "list_operations", "run_selftest",
     "write_module", "list_modules", "read_module",
     # Vision loop
-    "capture_review_set", "capture_inspection_view", "compare_before_after",
-    "thumbnail",
+    "capture_review_set", "compare_before_after",
     # Geometry
     "boolean_operation", "extrude_curve", "loft_surface", "revolve_profile",
     # Sections & plans
-    "create_section", "cut_section", "create_plan", "create_all_plans",
+    "create_section", "cut_section", "create_plan",
     "list_sections",
     # Materials
     "set_pbr_material", "list_materials", "search_materials", "download_material",
@@ -4114,6 +4333,14 @@ _STANDARD_TOOLS: frozenset[str] = _LEAN_TOOLS | frozenset({
     # Escape hatches
     "execute_python3", "run_command", "get_rhino_commands",
 })
+
+# Standard omissions and their covering surface (all remain plugin batch commands):
+# create_core -> create_object(type='core')
+# setup_arch_layers -> create_layer_tree
+# capture_inspection_view -> capture_viewport(view={...})
+# thumbnail -> capture_viewport(width=480, height=360, quality=75, format='jpeg')
+# capture_elevations -> capture_review_set(views=[...])
+# create_all_plans -> create_plan per detected level, optionally in batch
 
 
 def _inline_schema_refs(schema: Any, defs: dict[str, Any] | None = None, _depth: int = 0) -> Any:
@@ -4156,6 +4383,38 @@ def _inline_schema_refs(schema: Any, defs: dict[str, Any] | None = None, _depth:
     return out
 
 
+def _compact_input_schema(schema: Any) -> Any:
+    """Compact schema annotations/null unions without touching defaults or names."""
+    if not isinstance(schema, dict):
+        return schema
+    out = {key: value for key, value in schema.items() if key != "title"}
+    for key in ("properties", "$defs", "patternProperties"):
+        if isinstance(out.get(key), dict):
+            out[key] = {name: _compact_input_schema(value) for name, value in out[key].items()}
+    for key in ("items", "additionalProperties", "not", "contains"):
+        if isinstance(out.get(key), dict):
+            out[key] = _compact_input_schema(out[key])
+    for key in ("anyOf", "allOf", "oneOf", "prefixItems"):
+        if isinstance(out.get(key), list):
+            out[key] = [_compact_input_schema(value) for value in out[key]]
+    # Nullable types otherwise repeat {"type": "null"} for hundreds of fields.
+    # These keywords constrain only their applicable type and ignore null. Do not
+    # fold enums/consts or arbitrary combinators, which could still reject null.
+    union = out.get("anyOf", [])
+    nullable_keywords = {
+        "type", "items", "properties", "required", "additionalProperties",
+        "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+        "minLength", "maxLength", "pattern", "format", "minItems", "maxItems",
+        "uniqueItems", "minProperties", "maxProperties", "description",
+    }
+    if (len(union) == 2 and union[1] == {"type": "null"}
+            and isinstance(union[0].get("type"), str)
+            and set(union[0]) <= nullable_keywords):
+        out = {**out, **union[0], "type": [union[0]["type"], "null"]}
+        del out["anyOf"]
+    return out
+
+
 def _flatten_tool_schemas() -> int:
     """Rewrite every registered tool's advertised schema to be self-describing."""
     try:
@@ -4166,15 +4425,15 @@ def _flatten_tool_schemas() -> int:
     changed = 0
     for tool in tools.values():
         schema = getattr(tool, "parameters", None)
-        if not isinstance(schema, dict) or "$defs" not in schema:
+        if not isinstance(schema, dict):
             continue
         try:
-            tool.parameters = _inline_schema_refs(schema)
-            changed += 1
+            tool.parameters = _compact_input_schema(_inline_schema_refs(schema))
+            changed += tool.parameters != schema
         except Exception as e:  # never let schema polish break startup
             logger.warning("Could not inline schema for %s: %s", tool.name, e)
     if changed:
-        logger.info("Inlined $ref schemas for %d tools (parameters are now self-describing).", changed)
+        logger.info("Compacted schemas for %d tools (properties remain inlined).", changed)
     return changed
 
 
