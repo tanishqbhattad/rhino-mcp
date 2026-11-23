@@ -45,6 +45,48 @@ def test_pairs_begin_and_end_into_one_operation_with_duration(tmp_path):
     assert ops[0]["finished"] is True
 
 
+def test_new_wal_failure_details_reach_taxonomy_alongside_legacy_records(tmp_path):
+    records = []
+    for i, fields in enumerate([
+        {"error_code": "OBJECT_NOT_FOUND", "message": "Object wall not found"},
+        {"error_code": "OBJECT_NOT_FOUND", "message": "Object roof not found"},
+        {"error_code": "INVALID_ARGUMENTS", "message": "Invalid target"},
+        {"message": "Invalid target"},
+        {},  # Old logs only have status; they still load and form their own group.
+    ]):
+        pair = _op(str(i), "modify_object", f"2026-11-23T10:00:{i * 2:02}Z",
+                   f"2026-11-23T10:00:{i * 2 + 1:02}Z", status="error")
+        pair[-1].update(fields)
+        records.extend(pair)
+    ops = distill.pair_operations(distill.load_wal(_wal(tmp_path, records)))
+    assert ops[0]["error_code"] == "OBJECT_NOT_FOUND"
+    assert ops[0]["message"] == "Object wall not found"
+    assert ops[-1]["error_code"] is None and ops[-1]["message"] is None
+    failures = distill.report_data(ops)["taxonomy"]["failed_call"]
+    assert [f["op_indices"] for f in failures] == [[0, 1], [2], [3], [4]]
+    assert [f["error"] for f in failures[:3]] == [
+        "OBJECT_NOT_FOUND", "INVALID_ARGUMENTS", "Invalid target",
+    ]
+
+
+def test_plugin_wal_end_record_carries_only_error_details_with_capped_single_line_message():
+    plugin = EVALS.parent / "plugin"
+    dispatch = (plugin / "AIBridgeServer.cs").read_text(encoding="utf-8-sig")
+    end = dispatch[dispatch.index('WriteAheadLog.Append("end"'):].split(";", 1)[0]
+    assert 'r?["status"]?.ToString()' in end
+    assert 'r?["error_code"]?.ToString()' in end
+    assert 'r?["message"]?.ToString()' in end
+    source = (plugin / "OperationRegistry.cs").read_text(encoding="utf-8-sig")
+    append = source[source.index("public static void Append("):source.index("public static JArray GetRecent(")]
+    assert 'if (phase == "end" && status == "error")' in append
+    assert 'entry["error_code"] = errorCode ?? "COMMAND_FAILED"' in append
+    assert 'string.Join(" ", (message ?? "").Split(' in append
+    assert "'\\r', '\\n', '\\u0085', '\\u2028', '\\u2029'" in append
+    assert 'entry["message"] = singleLine.Length > 300 ? singleLine.Substring(0, 300) : singleLine' in append
+    for name in ("AIBridgeServer.cs", "OperationRegistry.cs"):
+        assert b"\n" not in (plugin / name).read_bytes().replace(b"\r\n", b"")
+
+
 def test_operation_that_began_but_never_ended_is_kept_and_flagged(tmp_path):
     """A crash mid-command is the case the WAL exists for - it must not vanish."""
     recs = _op("a", "execute_script", "2026-09-22T10:00:00Z", "2026-09-22T10:00:01Z")

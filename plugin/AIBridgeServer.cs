@@ -700,7 +700,8 @@ namespace RhinoAIBridge
                             OperationRegistry.Complete(requestId, r);
                             var snapA = SceneSnapshotRegistry.Active;
                             WriteAheadLog.Append("end", requestId, cmd["type"]?.ToString() ?? "?", null,
-                                snapA?.SceneVersion ?? 0, r?["status"]?.ToString() ?? "?");
+                                snapA?.SceneVersion ?? 0, r?["status"]?.ToString() ?? "?",
+                                r?["error_code"]?.ToString(), r?["message"]?.ToString());
                         }
                         return r;
                     }

@@ -48,7 +48,7 @@ from mcp.server.mcpserver import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
-from rhino_architect.results import result_tool, record_adjustment, current_adjustments
+from rhino_architect.results import result_tool, record_adjustment, current_adjustments, normalize_result
 from rhino_architect.errors import ERROR_CODES
 from rhino_architect import validation as V
 
@@ -398,6 +398,8 @@ async def _restore_gate(name: str, confirm: bool, ctx: Context) -> Any:
     if confirm and not can_elicit:
         return _Gate("run", verdict="model_confirmed")
     summary = await _exec_simple("query_scene", {"scope": "summary"})
+    if summary.get("error_code") == "RHINO_NOT_CONNECTED":
+        return _Gate("refuse", response=summary)
     n = summary.get("total_objects")
     current = f"the current scene ({n} objects)" if isinstance(n, int) else "the current scene"
     message = (f"Restore checkpoint '{name}'? This replaces {current}; anything built "
@@ -500,6 +502,17 @@ def _progress_bridge(ctx: Any) -> Any:
     return on_frame
 
 
+def _connection_error(exc: Exception) -> dict:
+    # Image-content lists bypass the tool's dict boundary, so normalize here too.
+    return normalize_result({
+        "status": "error",
+        "error_code": "RHINO_NOT_CONNECTED",
+        "message": f"Rhino is not connected: {exc}",
+        "recoverable": True,
+        "retry_hint": ERROR_CODES["RHINO_NOT_CONNECTED"]["fix"],
+    })
+
+
 async def _exec_simple(command: str, params: dict[str, Any], ctx: Any = None) -> dict:
     """Execute a command and return the raw result dict.
 
@@ -537,13 +550,7 @@ async def _exec_simple(command: str, params: dict[str, Any], ctx: Any = None) ->
                 result["slow_call"] = True
         return result
     except RhinoConnectionError as e:
-        return {
-            "status": "error",
-            "error_code": "RHINO_NOT_CONNECTED",
-            "message": str(e),
-            "recoverable": True,
-            "retry_hint": "Open Rhino, run AIBridge, then retry.",
-        }
+        return _connection_error(e)
     except RhinoCommandError as e:
         return {
             "status": "error",
@@ -853,7 +860,7 @@ async def _exec_batch(
             result["scene_version"] = resp.scene_version
         return result
     except RhinoConnectionError as e:
-        return {"status": "error", "error_code": "RHINO_NOT_CONNECTED", "message": str(e), "recoverable": True}
+        return _connection_error(e)
     except RhinoCommandError as e:
         return {"status": "error", "error_code": "COMMAND_FAILED", "message": str(e), "recoverable": True}
 
@@ -1824,6 +1831,10 @@ async def ping(params: Optional[Empty] = None, ctx: Context = None) -> dict:
                 "recoverable": True,
                 "hint": "Run AIBridgeStop then AIBridge in Rhino. If Rhino is closing or hidden, close it in Task Manager and reopen.",
                 "client": _client_report(ctx)}
+    except RhinoConnectionError as e:
+        return {**_connection_error(e),
+                "hint": "Is Rhino running with the AIBridge plugin loaded? Check 127.0.0.1:9544.",
+                "client": _client_report(ctx)}
     except Exception as e:
         return {"status": "error", "message": str(e),
                 "hint": "Is Rhino running with the AIBridge plugin loaded? Check 127.0.0.1:9544.",
@@ -2475,6 +2486,8 @@ async def capture_review_set(params: ReviewCaptureInput) -> Any:
     # Try to use the actual scene bbox when the caller did not provide one.
     if box_min is None or box_max is None or params.target is None:
         scene = await _exec_simple("query_scene", {"scope": "summary"})
+        if scene.get("error_code") == "RHINO_NOT_CONNECTED":
+            return scene
         bbox = scene.get("bbox") or scene.get("bounding_box") or {}
         mn = bbox.get("min") if isinstance(bbox, dict) else None
         mx = bbox.get("max") if isinstance(bbox, dict) else None
@@ -2543,6 +2556,9 @@ async def capture_review_set(params: ReviewCaptureInput) -> Any:
         command = "capture_viewport" if "view" in payload else "capture_inspection_view"
         result = await _exec_simple(command, {k: v for k, v in payload.items() if v is not None})
         content.extend(_named_image_content(name, result))
+        if result.get("error_code") == "RHINO_NOT_CONNECTED":
+            content[0].update(result)
+            break
     return content
 
 
@@ -2559,6 +2575,8 @@ async def compare_before_after(params: BeforeAfterInput) -> Any:
     capture_params.pop("as_json", None)
     capture_params["restore_state"] = True
     before = await _exec_simple("capture_viewport", capture_params)
+    if before.get("error_code") == "RHINO_NOT_CONNECTED":
+        return before
     raw_commands = [c.model_dump() for c in params.commands]
     batch_result = await _exec_batch(raw_commands, atomic=params.atomic, stop_on_error=params.stop_on_error)
     after = await _exec_simple("capture_viewport", capture_params)
@@ -2583,6 +2601,10 @@ async def compare_before_after(params: BeforeAfterInput) -> Any:
         ),
         "note": "Returned content order: metadata, before image, after image, optional diff heatmap.",
     }
+    for result in (batch_result, after):
+        if result.get("error_code") == "RHINO_NOT_CONNECTED":
+            meta.update({key: result[key] for key in ("status", "error_code", "message", "error")})
+            break
     content: list[Any] = [meta]
     content.extend(_named_image_content("before", before))
     content.extend(_named_image_content("after", after))
@@ -2916,7 +2938,7 @@ async def execute_python3(params: Python3Input, ctx: Context = None) -> dict:
                 })
         except RhinoConnectionError as exc:
             return finish({
-                "status": "error", "error_code": "RHINO_NOT_CONNECTED", "message": str(exc),
+                **_connection_error(exc),
                 "retry_hint": (
                     "The script may have partly run. Do not retry automatically; inspect "
                     'the scene before explicitly using engine="rhinocode".'
@@ -2943,6 +2965,8 @@ async def execute_python3(params: Python3Input, ctx: Context = None) -> dict:
         })
 
     start = await _exec_simple("start_script_server", {})
+    if start.get("error_code") == "RHINO_NOT_CONNECTED":
+        return finish(start)
     if start.get("status") != "ok" or start.get("started") is not True:
         return finish({
             "status": "error",
@@ -3496,6 +3520,8 @@ async def trace_pdf(
         "page_number": page_number,
     }
     rhino_result = await _exec_simple("apply_traced_elements", payload)
+    if rhino_result.get("error_code") == "RHINO_NOT_CONNECTED":
+        return {**rhino_result, "trace_metadata": meta, "rhino_result": rhino_result}
 
     return {
         "status": "ok",
@@ -4160,17 +4186,22 @@ async def run_selftest(params: Optional[SelfTestInput] = None) -> dict:
     params = params or SelfTestInput()
     stages: list[dict[str, Any]] = []
     overall_ok = True
+    connection_failure = {}
 
     async def stage(name: str, coro) -> dict:
-        nonlocal overall_ok
+        nonlocal overall_ok, connection_failure
         t = time.perf_counter()
         try:
             res = await coro
             ok = str(res.get("status", "ok")) == "ok" if isinstance(res, dict) else True
+        except RhinoConnectionError as e:
+            res, ok = _connection_error(e), False
         except Exception as e:  # noqa: BLE001 - report, never raise
             res, ok = {"status": "error", "message": str(e)}, False
         if not ok:
             overall_ok = False
+            if res.get("error_code") == "RHINO_NOT_CONNECTED" and not connection_failure:
+                connection_failure = res
         entry = {"stage": name, "ok": ok, "ms": round((time.perf_counter() - t) * 1000, 1)}
         if not ok:
             entry["detail"] = str(res.get("message") or res.get("error_code") or res)[:300]
@@ -4197,6 +4228,7 @@ async def run_selftest(params: Optional[SelfTestInput] = None) -> dict:
             "delete_objects", {"object_ids": ["by_layer:_selftest"]}))
 
     return {
+        **connection_failure,
         "status": "ok" if overall_ok else "error",
         "healthy": overall_ok,
         "stages": stages,
@@ -4245,12 +4277,12 @@ async def cancel_operation() -> dict:
     # facade/floor generators return partial results flagged cancelled: true.
     try:
         conn = await get_connection()
+        rid = conn.last_mutating_request_id
+        if not rid:
+            return {"status": "error", "message": "No mutating operation has been issued on this connection yet."}
+        result = await conn.cancel(rid)
     except RhinoConnectionError as e:
-        return {"status": "error", "error_code": "RHINO_NOT_CONNECTED", "message": str(e)}
-    rid = conn.last_mutating_request_id
-    if not rid:
-        return {"status": "error", "message": "No mutating operation has been issued on this connection yet."}
-    result = await conn.cancel(rid)
+        return _connection_error(e)
     result.setdefault("status", "ok")
     result["request_id"] = rid
     return result

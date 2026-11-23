@@ -283,7 +283,7 @@ namespace RhinoAIBridge
             {
                 if (_path != null) return _path;
                 var dir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AIBridge", "wal");
+                    System.Environment.GetFolderPath(System.Environment.SpecialFolder.ApplicationData), "AIBridge", "wal");
                 Directory.CreateDirectory(dir);
                 // prune old session files
                 try
@@ -293,12 +293,13 @@ namespace RhinoAIBridge
                     foreach (var f in old) { try { f.Delete(); } catch { } }
                 }
                 catch { }
-                _path = Path.Combine(dir, $"wal_{DateTime.Now:yyyyMMdd_HHmmss}_{Environment.ProcessId}.jsonl");
+                _path = Path.Combine(dir, $"wal_{DateTime.Now:yyyyMMdd_HHmmss}_{System.Environment.ProcessId}.jsonl");
                 return _path;
             }
         }
 
-        public static void Append(string phase, string requestId, string type, string paramsSummary, long sceneVersion, string status = null)
+        public static void Append(string phase, string requestId, string type, string paramsSummary, long sceneVersion,
+            string status = null, string errorCode = null, string message = null)
         {
             try
             {
@@ -312,6 +313,14 @@ namespace RhinoAIBridge
                 };
                 if (paramsSummary != null) entry["params"] = paramsSummary;
                 if (status != null) entry["status"] = status;
+                if (phase == "end" && status == "error")
+                {
+                    entry["error_code"] = errorCode ?? "COMMAND_FAILED";
+                    // Keep failure details useful to the distiller without journaling huge tracebacks.
+                    var singleLine = string.Join(" ", (message ?? "").Split(
+                        new[] { '\r', '\n', '\u0085', '\u2028', '\u2029' }, StringSplitOptions.RemoveEmptyEntries));
+                    entry["message"] = singleLine.Length > 300 ? singleLine.Substring(0, 300) : singleLine;
+                }
                 var line = entry.ToString(Formatting.None) + "\n";
                 lock (_gate) File.AppendAllText(EnsurePath(), line, Encoding.UTF8);
             }
@@ -330,7 +339,7 @@ namespace RhinoAIBridge
                 {
                     // No writes this session yet - fall back to the most recent session file.
                     var dir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AIBridge", "wal");
+                        System.Environment.GetFolderPath(System.Environment.SpecialFolder.ApplicationData), "AIBridge", "wal");
                     if (!Directory.Exists(dir)) return arr;
                     path = new DirectoryInfo(dir).GetFiles("wal_*.jsonl")
                         .OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault()?.FullName;

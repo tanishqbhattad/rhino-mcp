@@ -634,6 +634,8 @@ class RhinoProtocol:
                 {"type": "cancel", "params": {"request_id": request_id}},
                 timeout=HELLO_TIMEOUT, sent_flag=[False],
             )
+        except (RhinoConnectionError, OSError, asyncio.IncompleteReadError) as exc:
+            return {"status": "error", "error_code": "RHINO_NOT_CONNECTED", "message": f"Cancel failed: {exc}"}
         except Exception as exc:
             return {"status": "error", "message": f"Cancel failed: {exc}"}
 

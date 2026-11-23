@@ -222,7 +222,7 @@ ERROR_CODES = {
     },
     "RHINO_NOT_CONNECTED": {
         "meaning": "The MCP server lost or could not establish its connection to AIBridge.",
-        "fix": "Open Rhino, load AIBridge, and reconnect; inspect the scene and get_operation_result before resending any mutation that may have started.",
+        "fix": "Open Rhino, run AIBridge, and retry.",
     },
     "RHINO_NOT_RUNNING": {
         "meaning": "The command required an active Rhino document but none was available.",
