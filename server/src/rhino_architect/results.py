@@ -42,6 +42,8 @@ def _was_supplied(caller, param, requested):
 
 
 def record_adjustment(param, requested, used, reason):
+    if isinstance(requested, str) and isinstance(used, str) and requested.strip().casefold() == used.strip().casefold():
+        return used
     if requested != used and (items := _adjustments.get()) is not None:
         item = dict(param=param, requested=requested, used=used, reason=reason)
         if item not in items:
@@ -58,6 +60,25 @@ def normalize_result(result, *, warnings=(), adjusted=()):
     if not isinstance(result, dict):
         return result
     result = dict(result)
+    # Normalize children first so the parent can point to their concrete fixes.
+    if isinstance(result.get("results"), list):
+        result["results"] = [normalize_result(item) for item in result["results"]]
+        failures = [(i, item) for i, item in enumerate(result["results"])
+                    if isinstance(item, dict) and item.get("status") == "error"]
+        if failures and ("atomic" in result or "failed_index" in result
+                         or str(result.get("error_code", "")).startswith("BATCH_")):
+            index, child = failures[0]
+            index = child.get("index", index)
+            result["status"] = "error"
+            result["failed_index"] = index
+            rolled_back = result.get("rolled_back") or result.get("rollback_error")
+            result["error_code"] = "BATCH_ROLLED_BACK" if rolled_back else "BATCH_FAILED"
+            result.setdefault("message", f"Batch failed at results[{index}].")
+            child_error = child["error"]
+            error = dict(result["error"]) if isinstance(result.get("error"), dict) else {}
+            error["fix"] = (f"Inspect results[{index}] ({child_error['code']}): {child_error['fix']}"
+                            + (" Check the scene: rollback failed." if result.get("rollback_error") else ""))
+            result["error"] = error
     if not result.get("status"):
         failed = result.get("error_code") or result.get("error") or result.get("success") is False or result.get("ok") is False
         result["status"] = "error" if failed else "ok"
@@ -88,13 +109,10 @@ def normalize_result(result, *, warnings=(), adjusted=()):
                or ERROR_CODES.get(code, ERROR_CODES["COMMAND_FAILED"])["fix"])
         error.update(code=code, message=message, fix=fix)
         result["error"] = error
-    # Batch children have their own command boundary and must keep their own adjustments.
-    if isinstance(result.get("results"), list):
-        result["results"] = [normalize_result(item) for item in result["results"]]
     return result
 
 
-def result_tool(mcp, **options):
+def result_tool(mcp, *, result_adapter=None, **options):
     """Register metadata from the original signature, then wrap the SDK v2 Tool.fn.
 
     Resolvers and Context injection remain SDK-owned. All dict results, including
@@ -116,7 +134,8 @@ def result_tool(mcp, **options):
                     result = dict(result)
                     result["adjusted"] = [a for a in result["adjusted"]
                                           if _was_supplied(caller, a["param"], a["requested"])]
-                return normalize_result(result, adjusted=items)
+                result = normalize_result(result, adjusted=items)
+                return result_adapter(result) if result_adapter else result
             finally:
                 _adjustments.reset(token)
         mcp.add_tool(fn, **options)

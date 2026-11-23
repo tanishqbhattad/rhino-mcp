@@ -12,7 +12,8 @@ from rhino_architect.protocol import RhinoConnectionError, RhinoProtocol, RhinoR
 import rhino_architect.server as S
 
 
-FIX = "Open Rhino, run AIBridge, and retry."
+FIX = ("Open Rhino and run AIBridge. If a change may have started before the connection dropped, "
+       "check the scene or get_operation_result before retrying.")
 
 
 def assert_disconnected(result):

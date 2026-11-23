@@ -37,6 +37,16 @@ namespace RhinoAIBridge
                 .ThenBy(s => Distance(requested, s)).ThenBy(s => s, StringComparer.OrdinalIgnoreCase).Take(5));
         }
 
+        public static JArray CloseLayers(string requested, IEnumerable<string> choices)
+        {
+            // One edit only; changing a numbered layer (Layer 01 -> Layer 02) is intentional.
+            if (string.IsNullOrWhiteSpace(requested) || requested.Trim().Length < 4) return new JArray();
+            string digits = new string(requested.Where(char.IsDigit).ToArray());
+            return new JArray(Closest(requested, choices, layers: true).Where(path =>
+                Distance(requested, path.ToString()) == 1 &&
+                new string(path.ToString().Where(char.IsDigit).ToArray()) == digits));
+        }
+
         public static void Section(JObject result, JArray warnings, string name, Func<JToken> read)
         {
             try { result[name] = read(); }

@@ -254,8 +254,7 @@ async def test_fit_case_variants_choose_the_requested_framing_mode(monkeypatch, 
     result = await S.set_camera(S.SetCameraInput(location=[0, 0, 2], target=[0, 0, 0],
                                                 box_min=[0, 0, 0], box_max=[1, 1, 1], fit=fit))
     assert result["status"] == "ok"
-    if fit != fit.lower():
-        assert dict(param="fit", requested=fit, used=fit.lower(), reason="Canonical framing mode") in result["adjusted"]
+    assert all(a["param"] != "fit" for a in result.get("adjusted", []))
 
 
 async def test_unrecognized_fit_still_requires_a_choice_for_ambiguous_camera(monkeypatch):

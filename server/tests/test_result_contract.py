@@ -146,7 +146,7 @@ async def test_server_local_refusal_is_normalized(monkeypatch):
 
 async def test_sdk_omitted_defaults_are_not_adjustments(monkeypatch):
     async def fake(*args, **kwargs):
-        return {"adjusted": [dict(param="type", requested="box", used="BOX", reason="canonical")], "ids": []}
+        return {"adjusted": [dict(param="type", requested="box", used="sphere", reason="fallback")], "ids": []}
     monkeypatch.setattr(S, "_exec_simple", fake)
     async with Client(S.mcp, mode="2026-07-28") as client:
         a = await client.call_tool("create_object", {"params": {}})
@@ -162,12 +162,12 @@ async def test_server_adjustments_are_isolated_between_concurrent_calls():
 
     @result_tool(mcp, name="sample")
     async def sample(name: str):
-        record_adjustment("name", name, name.strip(), "trim")
+        record_adjustment("name", name, "first" if name.strip() == "first input" else name, "fallback")
         await asyncio.sleep(0)
         return {"warnings": ["plugin"]}
 
-    a, b = await asyncio.gather(sample(" first "), sample("second"))
-    assert a["adjusted"][0]["requested"] == " first "
+    a, b = await asyncio.gather(sample("first input"), sample("second"))
+    assert a["adjusted"][0]["requested"] == "first input"
     assert "adjusted" not in b
     assert isinstance(mcp._tool_manager._tools["sample"], ResultTool)
 
@@ -311,7 +311,8 @@ def test_every_wire_error_code_is_registered():
     # constants too. Explicit exclusions are non-error environment/geometry names.
     non_errors = {"BUILDING_MASS", "RHINO_AIBRIDGE_MODE", "RHINO_AIBRIDGE_SAFE_MODE", "RHINO_CONFIRM_DELETE_OVER",
                   "RHINO_HEARTBEAT_STARTUP_MAX_WAIT", "RHINO_HOST", "RHINO_MAX_AUTO_CHECKPOINTS", "RHINO_PORT",
-                  "RHINO_RAB", "RHINO_SAFE_MODE", "RHINO_SLOW_CALL_MS", "RHINO_TIMING", "RHINO_TOOLS"}
+                  "RHINO_RAB", "RHINO_SAFE_MODE", "RHINO_SLOW_CALL_MS", "RHINO_TIMING", "RHINO_TOOLS",
+                  "RHINO_AUTO_THUMBNAIL"}
     paths = list((ROOT / "plugin").glob("*.cs")) + list((ROOT / "server/src").rglob("*.py"))
     for path in paths:
         if path.name == "errors.py":

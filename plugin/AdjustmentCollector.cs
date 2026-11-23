@@ -12,6 +12,16 @@ namespace RhinoAIBridge
         private readonly AdjustmentCollector _parent;
         private readonly JArray _items = new JArray();
         private readonly JObject _supplied;
+        private readonly JArray _warnings = new JArray();
+        private readonly JArray _alternatives = new JArray();
+
+        public static void Warn(string message, JArray alternatives)
+        {
+            if (_current == null) return;
+            if (!_current._warnings.Any(x => x.ToString() == message)) _current._warnings.Add(message);
+            foreach (var path in alternatives)
+                if (!_current._alternatives.Any(x => JToken.DeepEquals(x, path))) _current._alternatives.Add(path.DeepClone());
+        }
 
         private AdjustmentCollector(JObject supplied)
         {
@@ -30,6 +40,8 @@ namespace RhinoAIBridge
             bool numeric = (before.Type == JTokenType.Integer || before.Type == JTokenType.Float)
                 && (after.Type == JTokenType.Integer || after.Type == JTokenType.Float);
             bool equal = numeric ? before.ToObject<double>().Equals(after.ToObject<double>()) : JToken.DeepEquals(before, after);
+            if (before.Type == JTokenType.String && after.Type == JTokenType.String)
+                equal = string.Equals(before.ToString().Trim(), after.ToString().Trim(), StringComparison.OrdinalIgnoreCase);
             if (_current != null && !equal)
             {
                 var item = new JObject { ["param"] = param, ["requested"] = before,
@@ -67,6 +79,13 @@ namespace RhinoAIBridge
         public JObject Complete(JObject result)
         {
             if (result == null) return result;
+            foreach (var field in new[] { "warnings", "alternatives" })
+            {
+                var items = result[field] as JArray ?? new JArray();
+                foreach (var item in field == "warnings" ? _warnings : _alternatives)
+                    if (!items.Any(x => JToken.DeepEquals(x, item))) items.Add(item.DeepClone());
+                if (items.Count > 0) result[field] = items;
+            }
             // Only caller values are eligible, even if an internal helper constructs p.
             var eligible = _items.Where(item => HasValue(_supplied, item["param"]?.ToString(), item["requested"])).ToList();
             var merged = result["adjusted"] as JArray ?? new JArray();

@@ -28,6 +28,10 @@ ERROR_CODES = {
         "meaning": "AIBridge refused the connection because authentication was missing or unsuccessful.",
         "fix": "Read the current AIBridge auth token and authenticate before sending commands; restart AIBridge if the token is stale.",
     },
+    "BATCH_FAILED": {
+        "meaning": "One or more batch sub-commands failed; earlier changes may remain.",
+        "fix": "Inspect failed_index and the corresponding results entry, correct its inputs, and check for partial changes before retrying.",
+    },
     "BATCH_ROLLED_BACK": {
         "meaning": "A batch sub-command failed and the batch reported its rollback outcome.",
         "fix": "Inspect failed_index, results, and rollback diagnostics; check the scene if rollback failed, then correct the failed sub-command before retrying.",
@@ -222,7 +226,7 @@ ERROR_CODES = {
     },
     "RHINO_NOT_CONNECTED": {
         "meaning": "The MCP server lost or could not establish its connection to AIBridge.",
-        "fix": "Open Rhino, run AIBridge, and retry.",
+        "fix": "Open Rhino and run AIBridge. If a change may have started before the connection dropped, check the scene or get_operation_result before retrying.",
     },
     "RHINO_NOT_RUNNING": {
         "meaning": "The command required an active Rhino document but none was available.",

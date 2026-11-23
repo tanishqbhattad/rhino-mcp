@@ -424,18 +424,26 @@ namespace RhinoAIBridge
                     catch (Exception e)
                     {
                         AIBridgeLogger.Log(LogLevel.ERROR, "Batch", "Atomic rollback failed", error: e.ToString());
-                        return Err("Atomic batch failed and rollback failed", "BATCH_ROLLED_BACK", new JObject
+                        var rollbackFailed = Err("Atomic batch failed and rollback failed", "BATCH_ROLLED_BACK", new JObject
                         {
                             ["rollback_error"] = e.Message,
                             ["failed_index"] = firstFailed,
                             ["results"] = results
                         });
+                        // Keep children at the normal batch boundary even when undo itself fails.
+                        rollbackFailed["results"] = results;
+                        rollbackFailed["failed_index"] = firstFailed;
+                        rollbackFailed["failed_indices"] = failed;
+                        rollbackFailed["atomic"] = true;
+                        rollbackFailed["rolled_back"] = false;
+                        rollbackFailed["rollback_error"] = e.Message;
+                        return rollbackFailed;
                     }
                 }
                 return new JObject
                 {
                     ["status"] = "error",
-                    ["error_code"] = "BATCH_ROLLED_BACK",
+                    ["error_code"] = atomic ? "BATCH_ROLLED_BACK" : "BATCH_FAILED",
                     ["message"] = atomic ? $"Atomic batch failed at op {firstFailed + 1}; changes rolled back" : $"Batch failed at op {firstFailed + 1}",
                     ["failed_index"] = firstFailed,
                     ["failed_indices"] = failed,
@@ -452,13 +460,16 @@ namespace RhinoAIBridge
                 ["count"] = results.Count,
                 ["results"] = results
             };
-            // One thumbnail for the entire batch - Claude sees the final state without an
-            // extra capture_viewport round-trip.
-            var batchThumb = TryCaptureThumbnail();
-            if (batchThumb != null) batchOk["thumbnail_base64"] = batchThumb;
+            // Preview capture is opt-in on THIS request, never plugin-global state.
+            bool autoThumbnail = cmd["auto_thumbnail"]?.ToObject<bool>() == true;
+            if (autoThumbnail)
+            {
+                var batchThumb = TryCaptureThumbnail();
+                if (batchThumb != null) batchOk["thumbnail_base64"] = batchThumb;
+            }
             // v4.8: big batches also get a plan + front strip so the model can verify
             // massing and elevation without a follow-up capture round-trip.
-            if (results.Count >= 8)
+            if (autoThumbnail && results.Count >= 8)
             {
                 var planThumb = TryCaptureViewThumbnail("top");
                 if (planThumb != null) batchOk["thumbnail_plan_base64"] = planThumb;
@@ -549,8 +560,8 @@ namespace RhinoAIBridge
         // U = mutating: open a Rhino undo record + a deferred-redraw scope.
         // Inside an atomic batch, suppress per-op undo records so the batch-level record
         // holds the full atomic unit (allowing single-Doc.Undo() rollback).
-        // Auto-thumbnail: after the RedrawScope exits (so viewport is updated), captures a small
-        // JPEG and embeds it in the response - only at the top level, not inside any batch.
+        // Opted-in auto-thumbnail: after redraw, capture a JPEG for the server to emit as
+        // an MCP image. Batch children never capture their own previews.
         Func<JObject, JObject> U(string name, Func<JObject, JObject> fn) => (p) =>
         {
             uint uid = 0;
@@ -579,7 +590,7 @@ namespace RhinoAIBridge
                     result["auto_checkpoint"] = autoCheckpoint;
                 // RedrawScope has exited - exactly one Redraw() has fired. Capture thumbnail
                 // only at the top level (not inside a batch - batch adds its own at the end).
-                if (_batchDepth == 0 && result?["status"]?.ToString() == "ok")
+                if (p["auto_thumbnail"]?.ToObject<bool>() == true && _batchDepth == 0 && result?["status"]?.ToString() == "ok")
                 {
                     var thumb = TryCaptureThumbnail();
                     if (thumb != null) result["thumbnail_base64"] = thumb;
@@ -1203,9 +1214,19 @@ namespace RhinoAIBridge
             {
                 var l = new Layer { Name = name };
                 if (color != null) l.Color = Color.FromArgb(color[0], color[1], color[2]);
-                idx = Doc.Layers.Add(l);
+                idx = AddLayerWithSuggestions(l, name);
             }
             if (idx >= 0) AdjustmentCollector.Record("layer", name, Doc.Layers[idx].FullPath, "Resolved actual layer name");
+            return idx;
+        }
+
+        static int AddLayerWithSuggestions(Layer layer, string fullPath)
+        {
+            var alternatives = ResultSuggestions.CloseLayers(fullPath,
+                Doc.Layers.Where(x => !x.IsDeleted).Select(x => x.FullPath));
+            int idx = Doc.Layers.Add(layer);
+            if (idx >= 0 && alternatives.Count > 0)
+                AdjustmentCollector.Warn($"Created new layer '{Doc.Layers[idx].FullPath}'; did you mean '{alternatives[0]}'?", alternatives);
             return idx;
         }
 
@@ -1448,8 +1469,7 @@ namespace RhinoAIBridge
                 return new JObject { ["count"] = selected.Count,
                     ["ids"] = new JArray(selected.Take(50).Select(o => o.Id.ToString())),
                     ["object_types"] = new JArray(selected.Select(o => o.ObjectType.ToString()).Distinct()),
-                    ["layers"] = new JArray(selected.Select(o => Doc.Layers[o.Attributes.LayerIndex].FullPath).Distinct()),
-                    ["objects"] = new JArray(selected.Take(50).Select(OI)) };
+                    ["layers"] = new JArray(selected.Select(o => Doc.Layers[o.Attributes.LayerIndex].FullPath).Distinct()) };
             });
             ResultSuggestions.Section(result, warnings, "view", () =>
             {
@@ -1485,7 +1505,9 @@ namespace RhinoAIBridge
                 result["total_objects"] = (document["object_counts_by_type"] as JObject)?.Properties().Sum(x => x.Value.ToObject<int>()) ?? 0;
             }
             if (result["units"] is JObject units) result["unit_system"] = units["model_unit_system"];
-            if (result["selection"] is JObject selection) result["selected_objects"] = selection["objects"];
+            if (result["selection"] is JObject)
+                ResultSuggestions.Section(result, warnings, "selected_objects", () =>
+                    new JArray(Doc.Objects.GetSelectedObjects(false, false).Take(50).Select(OI)));
             ResultSuggestions.Section(result, warnings, "layers", () => new JArray(Doc.Layers.Where(l => !l.IsDeleted)
                 .Select(l => new JObject { ["name"] = l.Name, ["visible"] = l.IsVisible, ["current"] = l.Index == Doc.Layers.CurrentLayerIndex })));
             if (warnings.Count > 0) result["warnings"] = warnings;
@@ -1516,7 +1538,7 @@ namespace RhinoAIBridge
             var layers = new JArray();
             foreach (var l in Doc.Layers.Where(x => !x.IsDeleted))
             {
-                byLayer.TryGetValue(l.Name, out int cnt);
+                byLayer.TryGetValue(l.FullPath, out int cnt);
                 layers.Add(new JObject
                 {
                     ["name"] = l.Name,
@@ -1544,7 +1566,8 @@ namespace RhinoAIBridge
             // Only used when the snapshot is somehow null. Mirrors v4 Phase 1 behavior.
             var objs = AllObjs();
             var byType = objs.GroupBy(o => o.Geometry?.ObjectType.ToString() ?? "?").ToDictionary(g => g.Key, g => g.Count());
-            var byLayer = objs.GroupBy(o => Doc.Layers[o.Attributes.LayerIndex]?.Name ?? "?").ToDictionary(g => g.Key, g => g.Count());
+            var byLayer = objs.Where(o => Doc.Layers[o.Attributes.LayerIndex] is Layer layer && !layer.IsDeleted)
+                .GroupBy(o => Doc.Layers[o.Attributes.LayerIndex].FullPath).ToDictionary(g => g.Key, g => g.Count());
             var bb = BoundingBox.Empty;
             foreach (var o in objs) if (o.Geometry != null) bb.Union(o.Geometry.GetBoundingBox(true));
             return Ok(
@@ -5399,7 +5422,8 @@ namespace RhinoAIBridge
                             newLayer.IsVisible = entry["visible"].ToObject<bool>();
                     }
 
-                    parentIdx = Doc.Layers.Add(newLayer);
+                    string fullPath = parentIdx >= 0 ? Doc.Layers[parentIdx].FullPath + "::" + partName : partName;
+                    parentIdx = AddLayerWithSuggestions(newLayer, fullPath);
                     if (parentIdx >= 0 && i == parts.Length - 1) created.Add(path);
                 }
 

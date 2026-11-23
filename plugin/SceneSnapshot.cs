@@ -93,7 +93,7 @@ namespace RhinoAIBridge
                 if (doc == null) return;
 
                 foreach (var l in doc.Layers.Where(x => !x.IsDeleted))
-                    _layerNames[l.Index] = l.FullPath ?? l.Name;
+                    _layerNames[l.Index] = l.FullPath;
 
                 var s = new ObjectEnumeratorSettings { DeletedObjects = false, HiddenObjects = true, LockedObjects = true };
                 foreach (var ro in doc.Objects.GetObjectList(s))
@@ -232,7 +232,7 @@ namespace RhinoAIBridge
             {
                 _layerNames.Clear();
                 foreach (var l in doc.Layers.Where(x => !x.IsDeleted))
-                    _layerNames[l.Index] = l.FullPath ?? l.Name;
+                    _layerNames[l.Index] = l.FullPath;
             }
             finally { _rw.ExitWriteLock(); }
             BumpVersion();
@@ -304,8 +304,8 @@ namespace RhinoAIBridge
                 var d = new Dictionary<string, int>(_byLayerIndex.Count);
                 foreach (var kv in _byLayerIndex)
                 {
-                    var name = _layerNames.TryGetValue(kv.Key, out var n) ? n : $"layer_{kv.Key}";
-                    d[name] = kv.Value.Count;
+                    // Layer-table events remove deleted names; stale object index buckets may remain.
+                    if (_layerNames.TryGetValue(kv.Key, out var path)) d[path] = kv.Value.Count;
                 }
                 return d;
             }

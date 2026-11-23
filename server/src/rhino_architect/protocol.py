@@ -529,6 +529,7 @@ class RhinoProtocol:
         *,
         atomic: bool = False,
         stop_on_error: Optional[bool] = None,
+        auto_thumbnail: bool = False,
         on_progress: Any = None,
     ) -> RhinoResponse:
         """Send a batch with atomic rollback / stop_on_error semantics.
@@ -538,16 +539,24 @@ class RhinoProtocol:
         """
         if len(commands) == 1 and not atomic:
             r = await self.send_command(
-                commands[0]["type"], commands[0].get("params"), on_progress=on_progress)
+                commands[0]["type"], {**(commands[0].get("params") or {}), "auto_thumbnail": auto_thumbnail},
+                on_progress=on_progress)
+            child = {"status": r.status, **r.result, "index": 0, "op_index": 1}
+            if r.message:
+                child["message"] = r.message
+            if r.warnings:
+                child["warnings"] = r.warnings
             return RhinoResponse(
                 status=r.status,
-                result={"results": [{"status": r.status, **r.result}], "count": 1, "atomic": False},
-                message=r.message,
+                result={"results": [child], "count": 1, "atomic": False,
+                        **({"error_code": "BATCH_FAILED", "failed_index": 0} if not r.ok else {})},
+                message="Batch failed at results[0]." if not r.ok else "",
                 scene_version=r.scene_version,
             )
 
         payload: dict[str, Any] = {
             "type": "batch", "commands": commands, "atomic": atomic,
+            "auto_thumbnail": auto_thumbnail,
             "request_id": uuid.uuid4().hex,
         }
         if stop_on_error is not None:

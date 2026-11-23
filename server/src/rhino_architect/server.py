@@ -187,7 +187,7 @@ _RAB_BOOTSTRAP = (
 mcp = MCPServer(name="RhinoAIBridge", version=_VERSION)
 
 def _tool(**options):
-    return result_tool(mcp, **options)
+    return result_tool(mcp, result_adapter=_auto_thumbnail_content, **options)
 
 
 # Helpers --------------------------------------------------
@@ -530,10 +530,14 @@ async def _exec_simple(command: str, params: dict[str, Any], ctx: Any = None) ->
     t1 = time.perf_counter()
     try:
         conn = await get_connection()
-        resp = await conn.send_command(command, params, on_progress=_progress_bridge(ctx))
+        resp = await conn.send_command(command, {**params, "auto_thumbnail": _auto_thumbnails_enabled()},
+                                       on_progress=_progress_bridge(ctx))
         if not resp.ok:
-            return {"status": "error", "message": resp.message, **(resp.result or {})}
+            return {"status": "error", "message": resp.message, **(resp.result or {}),
+                    **({"warnings": resp.warnings} if resp.warnings else {})}
         result = dict(resp.result) if resp.result else {}
+        if resp.warnings:
+            result["warnings"] = resp.warnings
         _reattach_binary_image(result)
         result.setdefault("status", "ok")
         if resp.scene_version is not None and "scene_version" not in result:
@@ -598,6 +602,35 @@ def _as_mcp_image(result: dict, key: str = "image_base64", default_format: str =
     if fmt == "jpg":
         fmt = "jpeg"
     return Image(data=base64.b64decode(b64), format=fmt)
+
+
+def _auto_thumbnails_enabled() -> bool:
+    return os.environ.get("RHINO_AUTO_THUMBNAIL") == "1"
+
+
+def _auto_thumbnail_content(result):
+    """Strip legacy thumbnail text everywhere; emit opted-in previews as MCP images."""
+    images = []
+
+    def clean(value):
+        if isinstance(value, dict):
+            meta = {}
+            for key, item in value.items():
+                if isinstance(key, str) and key.startswith("thumbnail") and key.endswith("_base64"):
+                    if item and _auto_thumbnails_enabled():
+                        images.append(_as_mcp_image({"status": "ok", "thumbnail_base64": item},
+                                                    default_format="jpeg"))
+                else:
+                    meta[key] = clean(item)
+            return meta
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        return value
+
+    meta = clean(result)
+    if not images:
+        return meta
+    return [*(meta if isinstance(meta, list) else [meta]), *images]
 
 
 def _image_with_metadata(result: dict, key: str = "image_base64", default_format: str = "png") -> list[Any] | dict:
@@ -846,8 +879,11 @@ async def _exec_batch(
         conn = await get_connection()
         resp = await conn.send_batch(
             commands, atomic=atomic, stop_on_error=stop_on_error,
+            auto_thumbnail=_auto_thumbnails_enabled(),
             on_progress=_progress_bridge(ctx))
         result = dict(resp.result) if resp.result else {}
+        if resp.warnings:
+            result["warnings"] = resp.warnings
         # A single non-atomic sub-command is sent as a direct command, so an
         # image-returning op (capture, section_preview) can bring back a binary
         # frame here too. Without this the raw bytes reach MCPServer and blow up
@@ -1776,16 +1812,18 @@ async def ping(params: Optional[Empty] = None, ctx: Context = None) -> dict:
         # Script engines: state availability outright so an agent never has to infer
         # it from a version string in a tool description (field report R1/S2).
         mode = str(data.get("mode") or "").lower()
+        conn = await get_connection()
+        inprocess = conn.supports("py3_inproc")
         rhino_ver = _parse_rhino_version(data.get("rhino_version"))
         rhinocode = _find_rhinocode()
         py3_reasons = []
-        if rhino_ver is None:
+        if not inprocess and rhino_ver is None:
             py3_reasons.append("could not parse the Rhino version")
-        elif rhino_ver < (8, 11):
+        elif not inprocess and rhino_ver < (8, 11):
             py3_reasons.append(
                 f"RhinoCode needs Rhino 8.11+, found {data.get('rhino_version')}"
             )
-        if rhinocode is None:
+        if not inprocess and rhinocode is None:
             py3_reasons.append("rhinocode CLI not found on PATH or in Rhino 8/System")
         if mode != "developer":
             py3_reasons.append(f"AIBridge mode is '{mode or 'unknown'}', execute_python3 needs 'developer'")
@@ -1799,7 +1837,7 @@ async def ping(params: Optional[Empty] = None, ctx: Context = None) -> dict:
             "python3": {
                 "available": not py3_reasons,
                 "tool": "execute_python3",
-                "engine": "RhinoCode CPython 3",
+                "engine": "CPython 3 (in-process)" if inprocess else "RhinoCode CPython 3",
                 "reason": "; ".join(py3_reasons) if py3_reasons else "ready",
                 "rhinocode_path": rhinocode,
             },
