@@ -1,6 +1,6 @@
 {
-  "plugin_version": "4.16.0",
-  "server_version": "4.16.0",
+  "plugin_version": "5.0.0",
+  "server_version": "5.0.0",
   "protocol_version": "5.1",
   "min_rhino_version": "8.0",
   "min_python_version": "3.10",
@@ -12,11 +12,11 @@
     "Rhino 8.18"
   ],
   "tool_profiles": {
-    "lean": 21,
-    "standard": 76,
-    "full": 128
+    "lean": 22,
+    "standard": 71,
+    "full": 129
   },
-  "plugin_commands": 160,
+  "plugin_commands": 162,
   "mcp_clients": {
     "claude_desktop": {
       "supported": true,
@@ -38,6 +38,17 @@
       "config_file": ".gemini/antigravity/mcp_config.json"
     }
   },
-  "breaking_changes": [],
-  "notes": "Protocol 5.1 adds the 'progress' feature: out-of-band progress frames during long commands, surfaced as MCP progress notifications. Purely additive and negotiated - 5.0 plugins and clients keep working, progress simply never appears. Protocol 5: multiplexed connection, idempotent retries via request_id replay, cooperative cancellation, binary image frames, WAL crash recovery. execute_python3 needs Rhino 8.11+ and now returns real stdout/stderr and tracebacks."
+  "breaking_changes": [
+    "Tool results add status, optional warnings/adjusted, and structured error details alongside legacy fields; clients must tolerate added fields.",
+    "Auto-thumbnails were previously on; now off by default. RHINO_AUTO_THUMBNAIL=1 opts into previews as MCP image blocks instead of base64 JSON text; explicit captures are unchanged.",
+    "Clients without elicitation receive needs_confirmation / CONFIRMATION_REQUIRED for gated deletes and every restore; re-call with confirm=true only after user agreement.",
+    "create_core, setup_arch_layers, capture_inspection_view, thumbnail, capture_elevations and create_all_plans moved from standard to full; plugin commands remain callable via batch.",
+    "Server uses MCP SDK v2 MCPServer; serves initialized 2025-11-25 and stateless 2026-07-28 clients."
+  ],
+  "notes": "Package 5.0.0 retains bridge protocol 5.1 and negotiated progress. execute_python3 requires Developer mode: auto prefers the plugin's py3_inproc Script Editor runner, otherwise rhinocode (Rhino 8.11+ and CLI); inprocess and rhinocode select explicitly. Failures never rerun on another engine. get_context is in every profile. Connection failures consistently use RHINO_NOT_CONNECTED; inspect the scene before retrying mutations. Failed batches use BATCH_FAILED / BATCH_ROLLED_BACK; inspect the failing results[i], its fix and rollback diagnostics. Typo-layer warnings include alternatives; the new layer was still created. Failed-command WAL end records include error_code and a single-line message capped at 300 characters; older logs remain compatible. Error registry: rhino://errors. tested_on records historical Rhino coverage, not live verification of this release; client minimum versions are retained historical metadata.",
+  "mcp_sdk_version": "2.3.0",
+  "mcp_protocol_versions": [
+    "2025-11-25",
+    "2026-07-28"
+  ]
 }

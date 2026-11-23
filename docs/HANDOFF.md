@@ -1,10 +1,10 @@
 # rhino-mcp — Engineering Handoff
 
-**Written:** 2026-09-11 · **Updated:** 2026-09-22 for v4.16.0
-**Repo:** `C:\Users\Tanishq\Documents\rhino-mcp` → https://github.com/tanishqbhattad/rhino-mcp
-**State:** don't trust a date in this file for that — ask git: `git log --oneline -1 origin/main`
-and `git describe --tags origin/main`. Releases are tagged `vX.Y.Z` on `main` (v4.16.0 onward;
-v4.9–v4.15 were never tagged).
+**Release documentation:** v5.0.0 (bridge protocol 5.1)
+**Repo:** https://github.com/tanishqbhattad/rhino-mcp
+**Release state:** inspect this checkout with `git status --short`, `git log --oneline -1`,
+`git describe --tags --always` and `git tag --points-at HEAD`. Version files describe the
+intended package version; they do not establish that it has been tagged, published or deployed.
 
 This document is written for an engineer (or Claude Code) picking the project up cold.
 Read §1–§3 to get oriented, §4 before you touch anything, §5 to run it, §9 for what's open.
@@ -39,8 +39,9 @@ It is **two processes**:
                                             └──────────────────────────┘
 ```
 
-The important consequence: **nothing works without Rhino 8 open and the AIBridge plugin
-loaded.** The Python half will start fine and every tool will time out.
+Scene operations require **Rhino 8 open and the AIBridge plugin loaded**. The Python server
+can start without Rhino; scene calls return connection errors while local tools/resources
+remain usable. Start with `get_context`, then `ping`.
 
 ### The project's actual thesis
 
@@ -60,7 +61,7 @@ thing*, it's probably the less valuable version of itself.
 
 ```
 rhino-mcp/
-├── VERSION                      4.16.0  — single source of truth, bump this
+├── VERSION                      5.0.0   — single source of truth, bump this
 ├── README.md                    user-facing + SEO/discoverability (keep current!)
 ├── INSTALL.bat                  end-user installer — logs to install-log.txt, never closes silently
 ├── INSTALL_GUIDE.txt
@@ -71,25 +72,26 @@ rhino-mcp/
 │   ├── uv.lock                  committed; CI runs --frozen
 │   ├── chat.py                  standalone OpenAI-compatible chat client (Ollama etc.)
 │   ├── src/rhino_architect/
-│   │   ├── server.py            3802 L  — 128 FastMCP tools, profiles, schema flattening
-│   │   ├── protocol.py           663 L  — Protocol 5.1 transport: multiplex, retry, cancel, progress
+│   │   ├── server.py                     129 MCPServer tools (MCP SDK v2), profiles, schema flattening
+│   │   ├── protocol.py                  Protocol 5.1 transport: multiplex, retry, cancel, progress
 │   │   ├── rab.py               1107 L  — 51-fn geometry stdlib injected into execute_script
-│   │   ├── pdf_tracer.py         488 L
-│   │   ├── material_downloader.py 374 L
+│   │   ├── pdf_tracer.py
+│   │   ├── material_downloader.py
+│   │   ├── results.py / errors.py / validation.py   result contract, registry, validation
 │   │   ├── doctor.py             190 L  — `uv run rhino-architect-doctor`
-│   │   └── validation.py          12 L
-│   └── tests/                   143 collected tests, 7 files — see §6
+│   └── tests/                   496 collected tests, 14 files — see §6
 │
-├── plugin/                      the C# half (12,104 L of .cs total)
-│   ├── CommandHandler.cs        5903 L  — THE dispatch table. All 160 commands land here.
-│   ├── SectionManager.cs        1224 L
-│   ├── AIBridgeServer.cs         872 L  — TCP listener, framing, request_id multiplexing
-│   ├── MaterialManager.cs        614 L
+├── plugin/                      the C# half
+│   ├── CommandHandler.cs                dispatch registry; list_commands includes 162 commands with batch
+│   ├── SectionManager.cs
+│   ├── AIBridgeServer.cs                TCP listener, framing, request_id multiplexing
+│   ├── AdjustmentCollector.cs / ResultSuggestions.cs   adjusted values and error alternatives
+│   ├── MaterialManager.cs
 │   ├── DisplayModeManager.cs      576 L
 │   ├── TracingManager.cs          532 L
 │   ├── SceneSnapshot.cs           516 L  — CountsByLayerIndex(), ByLayerName(descendants)
-│   ├── SemanticClassifier.cs      315 L
-│   ├── OperationRegistry.cs       313 L  — job model, cancellation token, ProgressReporter
+│   ├── SemanticClassifier.cs
+│   ├── OperationRegistry.cs             job model, cancellation token, ProgressReporter
 │   ├── DesignMemory.cs            242 L
 │   ├── AIBridgeLogger.cs / ChangeTracker.cs / BatchPlanner.cs / UiDispatcher.cs /
 │   │   RedrawScope.cs / SceneSnapshotRegistry.cs / AIBridgePlugin.cs
@@ -98,18 +100,20 @@ rhino-mcp/
 │
 ├── dist/plugin/                 PRE-BUILT .rhp that INSTALL.bat ships. MUST stay in sync — see §4
 ├── skills/rhino-architect/      Agent Skill: SKILL.md + 4 references + 2 generator scripts
-├── evals/                       run_evals.py + distill_session.py + 10 task JSONs + results.jsonl
+├── evals/                       run_evals.py + distill_session.py + README.md + 10 task JSONs
 ├── scripts/                     check_dist_current.ps1, doctor.py, patch_*_config.py
 ├── install/                     install-rhino-mcp.ps1, healthcheck, FIX-RHINO-MCP.bat, codex example
 ├── docs/                        audits, release notes, COMPATIBILITY.json, this file
 └── .github/workflows/ci.yml     plugin build + dist staleness + py_compile + ruff + pytest
 ```
 
+`evals/results.jsonl` is generated locally by `check` and is gitignored.
+
 ---
 
 ## 3. Architecture you need to hold in your head
 
-### Protocol 5 (`protocol.py` ↔ `AIBridgeServer.cs`)
+### Bridge protocol 5.1 (`protocol.py` ↔ `AIBridgeServer.cs`)
 
 Length-prefixed frames over TCP, **multiplexed by `request_id`**. This is what makes the
 project usable for real work: a 3-minute `execute_script` does not block `ping`, `query_scene`,
@@ -117,9 +121,10 @@ or `cancel_operation`. Concretely:
 
 - **Multiplexing** — responses are routed by `request_id`, not by arrival order.
 - **Idempotent replay** — a reconnect mid-write does not duplicate geometry.
-- **Cooperative cancellation** — `cancel_operation(request_id)`; the C# side polls a flag.
+- **Cooperative cancellation** — `cancel_operation()` takes no arguments and cancels the most
+  recent mutating operation on this connection; it sends that request's ID and the C# side polls a flag.
 - **Binary image frames** — flag `0x02`; viewport captures skip base64-in-JSON.
-- **WAL crash recovery** — write-ahead log so a Rhino crash mid-batch is recoverable.
+- **WAL crash recovery** — compare the mutating-command journal with the scene after a crash. Failed-command end records include `error_code` and a single-line `message` capped at 300 characters; older logs still load and success records are unchanged.
 - **Auto-cancel of abandoned reads** — if a read times out on the Python side and the call is
   `retry_safe_always`, the server fires `cancel(rid)` so the plugin stops doing dead work.
 - **Progress notifications (5.1, feature `progress`)** — a running command emits out-of-band
@@ -149,32 +154,70 @@ or `cancel_operation`. Concretely:
   a long job that outlives its timeout is *retrievable*, not lost. This was a field-report fix;
   don't regress it.
 
-`RHINO_HOST` / `RHINO_PORT` override the default `127.0.0.1:9544`.
+`RHINO_HOST` / `RHINO_PORT` override the Python server's connection target (default
+`127.0.0.1:9544`). The plugin listener is fixed at `127.0.0.1:9544`; other targets need a forward or proxy.
 
 ### Tool profiles (`RHINO_TOOLS=lean|standard|full`)
 
-128 registered tools is too many for most models' tool-selection to stay sharp, so profiles
+129 registered tools is too many for most models' tool-selection to stay sharp, so profiles
 control what gets **advertised**:
 
 | Profile | Tools | For |
 |---|---|---|
-| `lean` | 21 | Small/local models (Ollama), minimal context |
-| `standard` | 76 | **Default.** Claude/GPT-class daily driver |
-| `full` | 128 | Everything, incl. `*_json` twins + McNeel-compat aliases |
+| `lean` | 22 | Small/local models (Ollama), minimal context |
+| `standard` | 71 | **Default.** Claude/GPT-class daily driver |
+| `full` | 129 | Everything, incl. `*_json` twins + McNeel-compat aliases |
 
-(Counts measured by loading each profile, not estimated — an earlier draft said ~65 for
-`standard`. `RHINO_TOOLS=<profile> uv --directory server run python -c "import
-rhino_architect.server as S; print(len(S.mcp._tool_manager._tools))"` re-checks them.)
+Counts measured through the SDK's `tools/list`. `test_tool_budget.py` estimates definition
+cost as (description + serialized input-schema characters) / 4 and enforces standard <=
+10,000 tokens and lean <= 5,000.
 
-Critically: **pruned tools remain callable via `batch`.** Profiles cost nothing in capability,
-only in discoverability. `_LEAN_TOOLS` / `_STANDARD_TOOLS` are frozensets at
-`server.py:~3380`; `_apply_tool_profile()` does the pruning at startup.
+**Plugin commands omitted from a profile remain callable via `batch`.** `_LEAN_TOOLS` /
+`_STANDARD_TOOLS` define the sets; `_apply_tool_profile()` prunes at startup. `get_context`
+is available in every profile. Six tools moved from standard to full: `create_core` →
+`create_object(type="core")`, `setup_arch_layers` → `create_layer_tree`,
+`capture_inspection_view` / `thumbnail` → `capture_viewport`, `capture_elevations` →
+`capture_review_set`, `create_all_plans` → `create_plan` per level (optionally batched).
+
+### MCP SDK v2, results and confirmations
+
+The lockfile pins `mcp` 2.3.0; `MCPServer` serves both initialized MCP 2025-11-25 and
+stateless 2026-07-28 clients. These MCP versions are separate from bridge protocol 5.1.
+
+All tools use `results.py`: dictionary results retain legacy fields and gain `status`;
+`warnings` and `adjusted[]` are omitted when empty. Adjustments report `param`, `requested`,
+`used`, `reason`. Errors add `error{code,message,fix}`; suggestions use `alternatives`,
+`OBJECT_NOT_FOUND` includes `missing_ids` / `found_count`, and semantic validation returns
+`INVALID_ARGUMENTS` with all `error.problems`. Registry: `errors.py`, resource `rhino://errors`.
+
+Case/whitespace-only canonicalization no longer appears in `adjusted[]`. A `Created new
+layer ...; did you mean ...` warning signals a probable typo; the layer was still created,
+so use the intended alternative. Failed batches retain child messages and return
+`BATCH_FAILED` / `BATCH_ROLLED_BACK`, with a parent fix pointing to the failing `results[i]`,
+its code and fix. Inspect `rolled_back` / `rollback_error` and partial changes before retrying.
+Connection failures consistently return `RHINO_NOT_CONNECTED`, including ping, captures,
+batches and both Python 3 engines; check the scene before retrying a mutation that may have started.
+
+Auto-thumbnails were previously on; they now default off. `RHINO_AUTO_THUMBNAIL=1` opts into
+previews as MCP image blocks instead of base64 JSON text. Explicit captures are unchanged:
+verify each phase with `capture_viewport` / `capture_review_set`.
+
+`delete_objects` gates counts >= `RHINO_CONFIRM_DELETE_OVER` (default 25) and any non-empty
+`all` delete. Every `restore_checkpoint` gates. Clients with elicitation ask the user
+(legacy back-channel with 300-second timeout; modern `Elicit` / `InputRequiredResult`).
+`confirm=true` never bypasses elicitation. Clients without it receive `needs_confirmation` /
+`CONFIRMATION_REQUIRED` with impact facts; ask in chat unless the user already requested
+exactly that operation, then re-call with `confirm=true`. Never retry `USER_DECLINED`;
+`CONFIRMATION_FAILED` refuses when elicitation fails. Setting the delete threshold to 0
+disables only the delete gate. These gates cover structured delete/restore tools, not scripts
+or raw batch sub-commands; never use those to bypass user agreement. `ping.client` reports
+protocol, name/version, elicitation and progress token.
 
 ### Schema flattening (`_inline_schema_refs` / `_flatten_tool_schemas`)
 
 Pydantic emits `$ref`/`$defs` for model-typed params. Clients that don't dereference render the
 tool as `{"params": {}}` — the model then can't see a single parameter name and guesses. So at
-startup we **recursively inline** `$ref`s for all 43 model-based tools. If you add a tool with a
+startup we **recursively inline** `$ref`s for model-based tools. If you add a tool with a
 Pydantic model param, verify its schema renders with real properties.
 
 ### `rab` — the geometry stdlib
@@ -309,12 +352,21 @@ exit status — a script that raised returned exit code 0 with empty stderr, so
 `execute_python3` used to report `status: ok` for crashed scripts, and its `timeout_seconds`
 governed nothing.
 
-`execute_python3` therefore runs user code inside `_PY3_HARNESS` (`server.py`), which captures
+The `engine="rhinocode"` route runs user code inside `_PY3_HARNESS` (`server.py`), which captures
 stdout/stderr/traceback and writes `result.json` atomically (tmp + `os.replace`); the server
 polls for it until the deadline. The harness restores `sys.stdout` in `finally` — the script
 server is long-lived, and a leaked redirect would swallow output from every later script.
 Covered offline by `test_python3_harness.py` (the harness is plain CPython, so the tests just
 run it with the test interpreter).
+
+`execute_python3(engine="auto")` prefers plugin `run_python3` when `py3_inproc` is advertised:
+CPython 3 runs synchronously through `_-ScriptEditor _Run`, with a result-file harness in
+`CommandHandler.cs`. Otherwise auto uses RhinoCode (Rhino 8.11+ and CLI). `inprocess`
+requires plugin support (`PY3_INPROC_UNAVAILABLE` otherwise); `rhinocode` forces the CLI.
+Both require Developer mode and capture stdout/stderr/traceback, capped at 50,000 characters
+per output field. No failure reruns on another engine. `PY3_NO_RESULT` or timeout can leave
+partial work; inspect the scene and diagnostics before considering another call. Covered
+offline by `test_inproc_python.py` and `test_execute_python3_engine.py`.
 
 ### 4.11 Selectors accept a bare string
 
@@ -325,7 +377,7 @@ fail to deserialize as `List<string>`. Keep both paths working.
 
 ## 5. How to run, build, test, ship
 
-All commands assume `cd C:\Users\Tanishq\Documents\rhino-mcp`.
+Run commands from the root of your checkout.
 
 ### Python server
 
@@ -333,7 +385,7 @@ All commands assume `cd C:\Users\Tanishq\Documents\rhino-mcp`.
 uv --directory server sync --group dev --frozen     # install locked deps
 uv --directory server run rhino-architect           # run the MCP server (stdio)
 uv --directory server run rhino-architect-doctor    # diagnose a broken install
-uv --directory server run python -m pytest -q       # tests
+uv --directory server run --no-sync python -m pytest -q -p no:cacheprovider  # 496 passed
 uv --directory server run ruff check src tests ../evals
 ```
 
@@ -360,12 +412,13 @@ Logs: `%APPDATA%\AIBridge\logs\`
 
 ### Shipping a release
 
-1. Bump `VERSION` **and** `server/pyproject.toml:version` (they must match).
+1. Align `VERSION`, `server/pyproject.toml:version`, plugin version properties and
+   `docs/COMPATIBILITY.json`; run `uv --directory server lock`. Keep bridge protocol 5.1.
 2. Rebuild the plugin.
 3. **Refresh `dist/plugin/`** — this is what `INSTALL.bat` copies onto users' machines. It once
    drifted six weeks behind source and every install shipped a plugin missing most commands.
    CI guards it now, but CI can only catch it after you've pushed.
-4. `uv run python -m pytest -q` + `ruff check`.
+4. `uv --directory server run --no-sync python -m pytest -q -p no:cacheprovider` + `uv --directory server run ruff check src tests ../evals`.
 5. Update `README.md` if capabilities changed (tool counts, feature list).
 6. Commit, push, confirm CI green.
 
@@ -378,7 +431,9 @@ running Rhino and a running MCP server, and holds the window open with `set /p`.
 
 ## 6. Tests and evals
 
-### Unit tests — 143 collected, 7 files
+### Unit tests — 496 passed, 14 files
+
+Verified with `uv --directory server run --no-sync python -m pytest -q -p no:cacheprovider`.
 
 | File | Collected | Covers |
 |---|---|---|
@@ -386,13 +441,19 @@ running Rhino and a running MCP server, and holds the window open with `set /p`.
 | `test_protocol.py` | 23 | Protocol 5.1: framing, multiplex, retry, cancel, progress + its MCP bridge |
 | `test_field_report_regressions.py` | 18 | field-report fixes A1/A2/A6/A7, schema/eval contracts, progress wiring, checkpoint policy |
 | `test_python3_harness.py` | 14 | `execute_python3` output/exception capture (runs the harness, no Rhino) |
-| `test_distill_session.py` | 15 | WAL parsing, pairing, truncation, failure/retry mining, draft tolerances |
-| `test_elicitation.py` | 15 | delete/restore confirmation + `ping`'s client report, over a real in-memory MCP client |
+| `test_distill_session.py` | 61 | WAL parsing, failure details, flaw taxonomy, ranked fix list, draft tolerances |
+| `test_elicitation.py` | 60 | both MCP eras, client capabilities, delete/restore gates |
 | `test_rab.py` | 5 | `rab` helpers |
+| `test_inproc_python.py` | 17 | embedded CPython runner and locale-safe macros |
+| `test_execute_python3_engine.py` | 18 | engine routing and result shape |
+| `test_result_contract.py` | 74 | adjustments, validation, error registry and results |
+| `test_envelope_review.py` | 49 | result and validation review regressions |
+| `test_tool_budget.py` | 7 | definition budgets and schema compaction semantics |
+| `test_connection_errors.py` | 51 | consistent `RHINO_NOT_CONNECTED` results across connection-failure paths |
+| `test_livefixes.py` | 46 | opt-in image thumbnails, canonicalization, layer hints, batch diagnostics and context trimming |
 
-> Counted as pytest *collects* them, not as `def test_` lines. They differ:
-> `test_field_report_regressions.py` defines 9 functions, one parametrized over 4 tools,
-> giving 12 cases. Quote the collected number — it's the one CI gates on.
+Counts are collected pytest cases, including parametrization. The suite does not establish
+live Rhino execution; new in-process Script Editor behavior still needs live verification.
 
 `test_field_report_regressions.py` is the interesting one: it asserts against **C# source text**
 (the fixes need a live Rhino, so the *contract* is what's unit-testable). It will fail if someone
@@ -441,7 +502,8 @@ uv --directory server run python ../evals/distill_session.py draft latest --id m
     --out ../evals/tasks/11_my_task.json
 ```
 
-- **`report`** — command mix, failures, retries-after-failure, slowest calls, scene-version
+- **`report`** — failed calls, retries, script workarounds, changed defaults and call storms;
+  ranked fix list and `report --json`, alongside command mix, slow calls and scene-version
   progression. No Rhino needed. On the real 84-op Notre-Dame session it shows 376 s of command
   time, a 46 s `execute_script`, and **30 `set_camera` calls** — which is precisely the camera
   thrash the v4.13 `fit` work was built to remove. That is what this is for.
@@ -499,18 +561,21 @@ verified live in Rhino before being called done.
 
 ## 9. What's open
 
-### Nothing is mid-flight.
-v4.16.0 shipped to `main`. Check `git describe --tags origin/main` for the current release.
+### Current state
+
+Use `git status --short`, `git log --oneline -1`, `git describe --tags --always` and
+`git tag --points-at HEAD` for this checkout. Check the relevant remote refs for published
+release state; this document does not assert that v5.0.0 is shipped.
 
 ### Two items that need Tan (not code)
 
 1. 🔴 **Revoke the exposed GitHub PAT** — see §10.
-2. 🟡 **Update the GitHub repo description** — still says "115 AI tools"; it's **128** now.
-   This field lives only in GitHub's web UI (Settings → General, or the ✏️ on the repo home).
+2. 🟡 **Review the GitHub repo description** against the current 129-tool full profile.
+   Remote description state is not established by this checkout.
    Suggested text:
 
    > MCP server for Rhino 8 — AI-assisted architectural modelling with Claude, GPT, Codex,
-   > Gemini or Ollama. 128 tools, multiplexed transport, intent validation, and a geometry
+   > Gemini or Ollama. 129 tools, multiplexed transport, intent validation, and a geometry
    > stdlib for walls, vaults and tracery.
 
    Suggested topics to add: `agent-skills`, `parametric-design`, `rhino3d`, `mcp`,
@@ -521,13 +586,9 @@ v4.16.0 shipped to `main`. Check `git describe --tags origin/main` for the curre
 - **Only `batch` reports *real* percent progress.** Everything else long gets the elapsed-time
   heartbeat. `place_openings_on_facade` and `derive_floors_from_mass` walk lists internally and
   could report `wall i of n` from their loops — worth doing if they turn out to be slow.
-- **The client Tan actually uses supports neither elicitation nor progress.** Measured with
-  `ping`'s `client` report on 2026-10-13: `local-agent-mode-rhino-architect` (MCP
-  `2025-11-25`) declares no elicitation capability and sends no progress token. So delete/
-  restore confirmations are skipped and live progress is invisible there. Both features are
-  correct and verified against the SDK's own client; they light up in any client that
-  supports them. Call `ping` and read `client` to see what the current client does. Don't
-  infer it.
+- **Client support varies.** Call `ping` and read `client`; do not infer capabilities from
+  a client name. Without elicitation, delete/restore gates return `needs_confirmation`;
+  without a progress token, MCP live progress is not delivered.
 - **The WAL truncates params at ~300 chars**, so `execute_script` bodies never reach it and the
   distiller cannot mine `rab` usage. Widening the budget is a plugin change.
 - **`run_selftest` measures ~700 ms warm** here vs ~570 ms when written. Not isolated.
@@ -539,7 +600,7 @@ v4.16.0 delivered the MCP-spec progress work and the session distiller. Still op
 | Option | Why | Size |
 |---|---|---|
 | **Grasshopper bridge** | The single biggest capability gap. Parametric definitions are where Rhino power users live, and no MCP does this well. | Large — plan first |
-| **Structured output** | The last MCP-spec item: typed tool results clients can validate. | Medium |
+| **Typed output schemas** | Results now share a contract, but output schemas are deliberately omitted to avoid SDK v2 duplicating text and structuredContent. | Reassess SDK behavior before adding |
 
 ---
 
@@ -605,7 +666,8 @@ token on your behalf. Those two clicks are yours.
 
 ## 11. Conventions worth keeping
 
-- **`VERSION` is the single source of truth.** `pyproject.toml` mirrors it. Keep them equal.
+- **Keep release versions aligned.** `VERSION`, `pyproject.toml`, plugin version properties,
+  compatibility metadata and the generated lockfile must agree; bridge protocol remains 5.1.
 - **Ruff is configured to real bugs only** (`E9`, `F`). Style stays the author's call — don't
   turn on a formatter and reflow 18k lines.
 - **Comments explain *why*, especially for traps.** The good ones in this repo read like
@@ -627,7 +689,7 @@ If you're Claude Code starting cold, in order:
 
 1. `docs/HANDOFF.md` (this file) and `CLAUDE.md`
 2. `README.md` — what users are promised
-3. `server/src/rhino_architect/server.py` §TOOL PROFILES (~line 3370) — the tool surface shape
+3. `server/src/rhino_architect/server.py` §TOOL PROFILES (`_LEAN_TOOLS` / `_STANDARD_TOOLS`) — the tool surface shape
 4. `server/src/rhino_architect/protocol.py` — the transport contract
 5. `plugin/CommandHandler.cs` — the dispatch table; grep for the command name you care about
 6. `server/tests/test_field_report_regressions.py` — the invariants that must not break

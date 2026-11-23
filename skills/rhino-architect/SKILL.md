@@ -9,10 +9,18 @@ You are operating Rhino 8 through the `rhino-architect` MCP connector. You are a
 
 ## Session start (always)
 
-1. `ping` - confirms the bridge, and returns `unit_system`, `mode`, and `scene_version`. **If ping fails**: tell the user to open Rhino and run `AIBridge`. Do not retry more than twice.
+1. `get_context` - read selection, active view, units, document summary and latest checkpoint before editing; check partial-failure `warnings`. Then `ping` for bridge health, `mode`, `scene_version` and `client` capabilities. **If ping fails**: tell the user to open Rhino and run `AIBridge`. Do not retry more than twice.
 2. If the scene is not empty, `query_scene(scope="summary")` then `analyze_architecture` to understand what exists before touching anything.
 3. If this is a design session, `get_design_brief`. If it returns nothing and the user has described a project, store it with `set_design_brief` and add explicit constraints via `add_design_rule` (e.g. "floor-to-floor 3600mm", "grid 8400mm").
 4. All dimensions below assume **millimeters**. If `ping` reports a different unit system, convert every number or ask the user to switch.
+
+## Results and user agreement
+
+- Read `status`, `warnings` and `adjusted[]` on every result. Each adjustment (`param`, `requested`, `used`, `reason`) means the system changed a value: use the actual `used` value in later work. Empty warnings/adjustments are omitted.
+- On errors, read `error.fix` and `alternatives`; correct every `INVALID_ARGUMENTS` entry in `error.problems` together. For `OBJECT_NOT_FOUND`, inspect `missing_ids` / `found_count`. Error meanings and recovery steps: `rhino://errors`.
+- `Created new layer ...; did you mean ...` means a probable typo; the layer was still created. Use the intended alternative. Failed `batch`: read the failing `results[i]` and its fix for `BATCH_FAILED` / `BATCH_ROLLED_BACK`; inspect rollback diagnostics and partial changes before retrying.
+- On `needs_confirmation` / `CONFIRMATION_REQUIRED`, review the reported delete/restore impact. Ask the user unless they already requested exactly that operation and scope; only then re-call with `confirm=true`. It never bypasses elicitation. Never retry `USER_DECLINED`. `CONFIRMATION_FAILED` means the elicitation channel failed; resolve it before proceeding.
+- Prefer structured tools over scripts and command macros. In standard, use `create_object(type="core")`, `create_layer_tree`, `capture_viewport`, `capture_review_set` and `create_plan`. `create_core`, `setup_arch_layers`, `thumbnail`, `capture_inspection_view`, `capture_elevations` and `create_all_plans` are full-profile tools (their plugin commands remain callable via `batch`).
 
 ## The phase order
 
@@ -34,15 +42,15 @@ brief -> layers -> massing -> [verify] -> floors/structure -> [verify]
 ]}
 ```
 
-**Phase 3 - Verify.** After every phase: `capture_review_set` (or `thumbnail` for quick checks). Look at the images. If something is wrong, fix it before proceeding. Mutating tools already return an auto-thumbnail - read it.
+**Phase 3 - Verify.** After every phase: `capture_review_set` (or `capture_viewport` for quick checks). Look at the images and fix errors before proceeding. Auto-thumbnails default off; `RHINO_AUTO_THUMBNAIL=1` opts into MCP image previews.
 
-**Phase 4 - Core & structure.** `create_core` with `punch_through` to carve shafts through the floor stack. Columns on a grid via `batch`. Before adding structure to an existing model, `detect_design_patterns` to match the existing bay spacing.
+**Phase 4 - Core & structure.** `create_object(type="core", params={boundary:[...], height:H, punch_through:[...]})` carves the listed floor/mass solids; inspect `punched_mass_ids` and verify. Columns on a grid via `batch`. `analyze_architecture` is in standard; use it before adding structure.
 
-**Phase 5 - Envelope & openings.** `place_openings_on_facade(wall_ids=["by_layer:Wall"], rhythm=3000, ...)` does a whole facade in one call. For orientation-specific work: `select_by_semantic(type="opening", orientation="S")`.
+**Phase 5 - Envelope & openings.** `place_openings_on_facade(wall_ids=["by_layer:Wall"], rhythm=3000, ...)` cuts voids into walls, replacing their ids. Select facade walls by orientation with `select_by_semantic(type="wall", orientation="S")`. Checkpoint before cutting; restore it or rebuild the walls to change the rhythm.
 
-**Phase 6 - Drawings.** See `references/drawings-and-presentation.md`. Plans: `create_plan` / `create_all_plans`. Sections: `create_section` then `cut_section`. These restore the user's viewport by default - keep it that way.
+**Phase 6 - Drawings.** See `references/drawings-and-presentation.md`. Plans: `create_plan` per level, optionally in `batch`. Sections: `create_section` then `cut_section`. These restore the user's viewport by default - keep it that way.
 
-**Phase 7 - QA & handoff.** `detect_clashes` (empty scope = whole scene), `report_areas(by="level")` against the brief, then `log_session` with a 2-4 sentence summary. Always end significant sessions with `log_session`.
+**Phase 7 - QA & handoff.** `detect_clashes` (empty scope = whole scene), `report_areas(by="level")` against the brief, then `log_session` (full profile or via `batch`) with a 2-4 sentence summary.
 
 ## Assert intent, not just validity
 
@@ -65,16 +73,14 @@ Large models fail differently from small ones. The rules that matter:
 
 - **One heavy call per turn.** Rhino executes on a single UI thread, so a slow call blocks every later one. Do not send a big script and four captures together — the captures will queue behind it and time out.
 - **Keep scripts under ~60 s.** Split by phase (layers → plan → walls → openings → vaults → roof). Pass `timeout_seconds` when a phase genuinely needs longer.
-- **A client timeout does NOT mean it failed.** The script keeps running and finishes. Take the `request_id` from the error and call `get_operation_result(request_id=...)`, or `list_operations` to see what is still going. Re-running the same tool is also safe (idempotent replay).
+- **A client timeout does NOT prove failure.** The operation may still be running. Take the `request_id` from the error and call `get_operation_result(request_id=...)`, or `list_operations`. Transport replay protects the same `request_id`; a fresh tool call can duplicate work.
 - **Write a module in phase 1.** `write_module('nd_lib', ...)` then `nd = rab.use('nd_lib')` in every later script. Prefix the name with the project — modules are per-user, not per-document.
 - **Verify after any timeout** with `ping` (compare `scene_version`) then `query_scene(scope='summary')` before rebuilding anything.
 - **Scope your QA.** `report_areas(scope='by_layer:Building')` and `validate_objects(since_version=N)` instead of whole-scene sweeps; whole-scene volume integration on thousands of objects is what times out.
 - **Check the brief with `assert_dimensions`**, not by eye. A consistent deviation sign across rows means one wrong base coordinate, not many wrong objects.
 - **`checkpoint="off"`** on read-only audits and diagnostics; every mutating script can otherwise write a full .3dm.
 
-**Engine note:** `execute_python3` needs Rhino 8.11+. On 8.9 it is unavailable — `ping.script_engines.python3.reason` says so explicitly. Everything runs in IronPython 2 there, so no f-strings, no type hints.
-
-On 8.11+, `execute_python3` returns the script's real `stdout`/`stderr`, and a script that raises comes back as `status: "error"` with `error_code: "PY3_SCRIPT_ERROR"` and a `traceback` pointing at your line. So `print()` is a fine way to report measurements, and a clean `status: "ok"` means the script genuinely ran to the end. `timeout_seconds` (default 45, max 300) is the real wait; on `PY3_TIMEOUT` the script may still be running in Rhino and its output lands in `result_path`.
+**Python 3 engines:** `execute_python3` requires Developer mode. Default `engine="auto"` uses the in-process CPython Script Editor runner when the plugin advertises `py3_inproc`, otherwise RhinoCode (Rhino 8.11+ and CLI). `inprocess` requires that feature (`PY3_INPROC_UNAVAILABLE` otherwise); `rhinocode` forces the CLI. Both return captured `stdout` / `stderr` / `traceback` and report script exceptions as `PY3_SCRIPT_ERROR`. `timeout_seconds` defaults to 45, max 300; `PY3_TIMEOUT` retains a `result_path` on the CLI route. Never automatically rerun after `PY3_NO_RESULT` or a timeout, including on another engine: inspect the scene and diagnostics for partial work first.
 
 ## Reuse code instead of re-pasting it
 
@@ -105,7 +111,7 @@ Before a large or destructive batch: `batch_preview` (free, zero mutations). Bef
 
 ## Scripts: when tools aren't enough
 
-`execute_script` runs **IronPython 2** inside Rhino (`rs`, `sc`, `Rhino`, `Rhino.Geometry.*` pre-imported). Hard rules: no f-strings, no type hints, no `encoding=` kwarg on open() (use `io.open`), no `re.fullmatch`. `execute_python3` runs CPython 3 via rhinocode (needs Developer mode) - prefer it for anything with modern-Python dependencies.
+Use scripts only when structured tools do not cover the task. `execute_script` runs **IronPython 2** inside Rhino (`rs`, `sc`, `Rhino`, `System`, `rab` pre-imported). Hard rules: no f-strings, no type hints, no `encoding=` kwarg on open() (use `io.open`), no `re.fullmatch`. Use `execute_python3` for modern-Python dependencies; choose its engine as above. Script execution requires Developer mode.
 
 The **`rab` helper library is auto-imported** into every `execute_script` - prefer it over raw rhinoscriptsyntax for common elements: `rab.wall(a, b, height, thickness)`, `rab.slab(points, thickness, z)`, `rab.column(pt, w, d, h, z)`, `rab.extrude(points, height, z)`, `rab.grid(origin, nx, ny, sx, sy)`, `rab.ids_on(layer)`, `rab.bbox(ids)`, `rab.move/copy_to(ids, vec)`, `rab.boolean_diff(a, b)` (validity-checked), `rab.layer(path, color)`, `rab.info()`. Five lines of rab beat fifty lines of boilerplate and fail with useful messages.
 
@@ -129,12 +135,12 @@ Cache derived data across calls with `set_state` / `get_state` instead of re-der
 - Do not use `run_command` when a structured tool exists - it has no rollback.
 - Do not leave low-confidence traced geometry unreviewed: after `trace_pdf`, inspect the `Traced::REVIEW` layer with the user.
 - Do not delete with `delete_objects(["all"])` unless the user explicitly asked to clear the scene; prefer `by_layer:` scoping.
-- Do not retry a tool that returned `status: "cancelled"` with `error_code: "USER_DECLINED"`. Large deletes and `restore_checkpoint` ask the user to confirm first (when the client supports it), and that status means they said no. Ask them in chat what they want instead, usually a narrower selection. `CONFIRMATION_FAILED` means the dialog could not be shown: ask in chat.
+- Do not bypass a delete/restore confirmation by wrapping it in a script or `batch`.
 - Do not disturb the user's viewport: keep `restore_state`/`restore_view` defaults on captures and drawing tools.
 
 ## When things go wrong
 
-Read `references/recovery-and-qa.md` for the full playbook. Short version: command timeout → it may still be running; re-issuing the same call is safe (idempotent replay), or `cancel_operation`. Rhino crashed → `get_recovery_log` (WAL) to see what was in flight, then diff with `query_scene`. Bad geometry state → `restore_checkpoint`. Boolean returned nothing → geometry validity issue: `validate_objects` on the inputs, check for coplanar faces, nudge one operand 1mm.
+Read `references/recovery-and-qa.md` for the full playbook. Timeout → inspect `get_operation_result` / `list_operations`, or `cancel_operation`. `RHINO_NOT_CONNECTED` → reconnect, then inspect the scene before retrying a mutation. Rhino crashed → inspect `get_recovery_log` (full profile or `batch` with `{type:"get_recovery_log", params:{limit:50}}`), then compare with `query_scene`. Bad state → `restore_checkpoint` with user agreement as above. Boolean returned nothing → validate inputs, check coplanar faces, nudge one operand 1mm.
 
 ## References
 

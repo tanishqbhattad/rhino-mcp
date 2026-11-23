@@ -22,12 +22,12 @@ Several Rhino MCP servers exist. This one is built for **long, real modelling se
 
 |  | This project |
 |---|---|
-| **Tool surface** | 128 tools, curated into `lean` / `standard` / `full` profiles so small models aren't drowned |
+| **Tool surface** | 129 tools, curated into `lean` / `standard` / `full` profiles so small models aren't drowned |
 | **Transport** | **Protocol 5.1** — multiplexed, so reads, `ping` and cancel answer instantly while a 3-minute script runs, and long batches report live progress |
 | **Reliability** | Idempotent retries (no duplicate geometry on reconnect), atomic batches with rollback, write-ahead-log crash recovery |
 | **Correctness** | **Intent validation** — asserts what the geometry *means*, not just that it parses |
 | **Geometry stdlib** | `rab` helpers auto-imported into every script: walls, slabs, grids, **pointed arches, rib vaults, rose tracery, mouldings** |
-| **Vision loop** | Auto-thumbnails after every edit, multi-angle review sets, before/after pixel diffs, one-call section previews |
+| **Vision loop** | Explicit viewport captures, opt-in auto-thumbnails, multi-angle review sets, before/after pixel diffs, one-call section previews |
 | **Install** | Pre-built plugin — **no .NET SDK needed**, one double-click, and it verifies itself |
 
 If Rhino MCP saves you modelling time, please **star the repo** — stars are how other Rhino users find it.
@@ -87,7 +87,9 @@ You can ask for:
 
 Requirements: Windows, **Rhino 8**, and one MCP-capable AI client. No .NET SDK required.
 
-Access modes are set with the `RHINO_AIBRIDGE_MODE` environment variable — `safe` (blocks code and destructive edits), `standard` (allows deletes/booleans), or `developer` (everything, required for `execute_python3`).
+**Package launch (available once published to PyPI):** after installing and loading the AIBridge plugin separately, use `uvx rhino-architect@latest` to start the MCP server. In a client's server configuration, use `"command": "uvx", "args": ["rhino-architect@latest"]`. This launches the Python server; the plugin is still required. The repository install above remains available.
+
+Access modes are set with the `RHINO_AIBRIDGE_MODE` environment variable in Rhino's environment — `safe` (blocks code and destructive edits), `standard` (allows deletes/booleans), or `developer` (everything, required for script execution).
 
 ---
 
@@ -114,24 +116,26 @@ The two-centred arch solver uses `c = (h²−s²)/2s`, `R = c+s`, and the extrad
 
 ---
 
-## Tool surface: 128 tools, three profiles
+## Tool surface: 129 tools, three profiles
 
 Set `RHINO_TOOLS=lean|standard|full` in the server environment:
 
 | Profile | Tools | For |
 |---|---|---|
-| `lean` | 21 | small/local models (Ollama), minimal context |
-| `standard` *(default)* | 76 | Claude / GPT-class daily driving |
-| `full` | 128 | everything, including JSON twins and compatibility aliases |
+| `lean` | 22 | small/local models (Ollama), minimal context |
+| `standard` *(default)* | 71 | Claude / GPT-class daily driving; about 10K tokens of definitions |
+| `full` | 129 | everything, including JSON twins and compatibility aliases |
 
-Anything not exposed in the active profile is **still callable** as a `batch` sub-command, and the live command list is always available from `list_commands` and the `rhino://capabilities` resource.
+Plugin commands omitted from the active profile are **still callable** as `batch` sub-commands. Python-local tools such as `preview_pdf_page` require the profile that exposes them. The live plugin command list is available from the `rhino://capabilities` resource or `list_commands` as a `batch` sub-command; no profile exposes `list_commands` as an MCP tool.
+
+The tables below include full-profile tools. Six tools moved out of standard in v5.0.0; use their structured equivalents there: `create_core` → `create_object(type="core")`, `setup_arch_layers` → `create_layer_tree`, `capture_inspection_view` / `thumbnail` → `capture_viewport`, `capture_elevations` → `capture_review_set`, and `create_all_plans` → `create_plan` per level (optionally in `batch`).
 
 ### Scene & context
 | Tool | What it does |
 |------|-------------|
 | `ping` | Health check — Rhino version, units, `scene_version` etag, and **which script engines are actually available** |
+| `get_context` | Start here: selection, active view, units, document summary and latest checkpoint; partial failures appear in `warnings`. Available in every profile |
 | `query_scene` | Universal query: filter by type, layer, name, bbox; `columnar` format saves 40–60% tokens |
-| `list_commands` | Live plugin dispatch table (never drifts from the code) |
 | `get_scene_diff` / `get_change_log` / `get_tracker_version` | Incremental sync — catch up on user edits cheaply |
 | `get_state` / `set_state` / `clear_state` | Session scratchpad for derived data |
 
@@ -140,7 +144,7 @@ Anything not exposed in the active profile is **still callable** as a `batch` su
 |------|-------------|
 | `create_object` | Universal create: wall, slab, column, opening, roof, massing, core + primitives |
 | `derive_floors_from_mass` | Section a massing solid at floor heights into real slabs (variable storey heights) |
-| `create_core` | Lift/stair/shaft core, with `punch_through` to carve real voids |
+| `create_core` *(full profile)* | Lift/stair/shaft core, with `punch_through` to carve real voids |
 | `place_openings_on_facade` | A whole facade of openings in one call |
 | `loft_surface` · `sweep1` · `sweep2` · `pipe_curve` · `extrude_curve` · `network_surface` · `sphere_patch` · `revolve_profile` | Surface and solid modelling |
 | `boolean_operation` · `trim_with_planes` | Constructive solid geometry |
@@ -160,17 +164,21 @@ Anything not exposed in the active profile is **still callable** as a `batch` su
 ### Viewport, drawings & presentation
 | Tool | What it does |
 |------|-------------|
-| `capture_viewport` · `thumbnail` · `get_viewport_image` | Images straight into the conversation |
+| `capture_viewport` · `get_viewport_image` | Images straight into the conversation |
+| `thumbnail` · `capture_inspection_view` *(full profile)* | Quick images and bbox framing; use `capture_viewport` in standard |
 | `capture_review_set` | Hero, plan, elevations and detail in one multi-image call |
+| `capture_elevations` *(full profile)* | Orthographic review set; use `capture_review_set` in standard |
 | `compare_before_after` | Capture → edit → capture, with pixel-change metrics |
-| `capture_inspection_view` · `set_camera` · `set_view` | Precise camera control (bbox framing or explicit) |
-| `create_section` · `cut_section` · `create_elevation` · `create_plan` · `create_all_plans` · `list_sections` | Drawing production |
+| `set_camera` · `set_view` | Precise camera control (bbox framing or explicit) |
+| `create_section` · `cut_section` · `create_elevation` · `create_plan` · `list_sections` | Drawing production |
+| `create_all_plans` *(full profile)* | Plans for all detected levels; use `create_plan` per level in standard |
 | `create_display_mode` · `apply_display_mode` · `capture_illustration` | 8 illustration presets: diagram, technical, blueprint, sketch, axonometric, atmospheric, monochrome, cutaway |
 
 ### Layers, materials & memory
 | Tool | What it does |
 |------|-------------|
-| `create_layer_tree` · `setup_arch_layers` · `create_layer` · `batch_layer_visibility` | Layer discipline in one call |
+| `create_layer_tree` · `create_layer` · `batch_layer_visibility` | Layer discipline in one call |
+| `setup_arch_layers` *(full profile)* | Architectural layer preset; use `create_layer_tree` in standard |
 | `set_pbr_material` · `set_layer_material` · `search_materials` · `download_material` · `edit_material` | PBR materials + CC0 AmbientCG library with unit-aware UV scaling |
 | `set_design_brief` · `add_design_rule` · `tag_object` · `get_provenance` · `search_memory` · `name_group` · `log_session` | **Design memory persisted inside the .3dm** — survives save/reload |
 
@@ -179,10 +187,13 @@ Anything not exposed in the active profile is **still callable** as a `batch` su
 |------|-------------|
 | `import_dwg` · `trace_pdf` · `get_pdf_info` · `calibrate_scale` · `export_objects` | Get existing drawings in, get geometry out |
 | `execute_script` | IronPython 2 inside Rhino, with `rab` auto-imported |
-| `execute_python3` | CPython 3 via RhinoCode (Rhino 8.11+, Developer mode) |
+| `execute_python3` | CPython 3 in Rhino, Developer mode: `engine="auto"` prefers the plugin's in-process Script Editor runner (`py3_inproc`), otherwise RhinoCode (8.11+). Explicit choices: `inprocess`, `rhinocode` |
 | `write_module` · `list_modules` · `read_module` | Reusable code libraries, no file locking |
 | `batch` · `batch_preview` | Atomic multi-op transactions and dry runs |
-| `save_checkpoint` · `restore_checkpoint` · `undo` · `cancel_operation` · `get_recovery_log` | Rollback, cancellation and crash recovery |
+| `save_checkpoint` · `restore_checkpoint` · `undo` · `cancel_operation` | Rollback and cancellation |
+| `get_recovery_log` *(full profile, or via `batch`)* | Crash-recovery journal |
+
+Tool results keep their existing fields and add a consistent `status`. Read `warnings` and `adjusted[]` (`param`, `requested`, `used`, `reason`); both are omitted when empty. Errors include `error{code,message,fix}` alongside legacy fields, with `alternatives` where available. `OBJECT_NOT_FOUND` includes `missing_ids` / `found_count`; semantic validation returns `INVALID_ARGUMENTS` with every problem in `error.problems`. The error registry is available at `rhino://errors`.
 
 ---
 
@@ -229,7 +240,8 @@ RHINO_PORT = "9544"
 Configured automatically at `%USERPROFILE%\.gemini\antigravity\mcp_config.json`. Restart Antigravity, then ask *"ping Rhino"*.
 
 ### Ollama (fully local, free)
-Use `RHINO_TOOLS=lean` so a smaller model isn't overwhelmed.
+For local models using an MCP client, set `RHINO_TOOLS=lean` in the server environment.
+The repository demo (`server/chat.py`) connects directly to the plugin with its own small tool set; `RHINO_TOOLS` does not affect it. It is not an installed package command.
 ```
 ollama pull qwen2.5-coder:7b
 cd server && uv run python chat.py --provider ollama --model qwen2.5-coder:7b
@@ -243,12 +255,13 @@ Best local models: `qwen2.5-coder:32b`, `deepseek-r1:32b`, `llama3.1:70b`.
 | Variable | Default | Purpose |
 |---|---|---|
 | `RHINO_TOOLS` | `standard` | Tool profile: `lean`, `standard`, `full` |
-| `RHINO_AIBRIDGE_MODE` | `safe` | Plugin access mode: `safe`, `standard`, `developer` |
+| `RHINO_AIBRIDGE_MODE` | `safe` | Set in Rhino's environment: `safe`, `standard`, `developer`; scripts require `developer` |
 | `RHINO_HOST` / `RHINO_PORT` | `127.0.0.1` / `9544` | Bridge address |
 | `RHINO_SAFE_MODE` | unset | `1` blocks destructive tools on the Python side too |
 | `RHINO_TIMING` | unset | `1` adds `elapsed_ms` to every response |
+| `RHINO_AUTO_THUMBNAIL` | unset (off) | `1` opts into automatic previews after mutations, returned as MCP image blocks instead of base64 JSON text. Use `capture_viewport` / `capture_review_set` for explicit verification |
 | `RHINO_RAB` | `1` | `0` disables the auto-imported `rab` helpers |
-| `RHINO_CONFIRM_DELETE_OVER` | `25` | Deletes this large (and any delete of `all`) ask you to confirm first, if your client supports MCP elicitation. `0` turns it off |
+| `RHINO_CONFIRM_DELETE_OVER` | `25` | Deletes of at least this many objects, or any non-empty `all` delete, require confirmation. Clients without elicitation get `needs_confirmation` and must re-call with `confirm=true` after user agreement. `0` disables the delete gate; restores always require confirmation |
 | `RHINO_SLOW_CALL_MS` | `5000` | Calls slower than this always report `elapsed_ms`. `0` turns it off |
 | `RHINO_MAX_AUTO_CHECKPOINTS` | `10` | How many automatic checkpoints to keep (plugin side) |
 
@@ -260,19 +273,19 @@ Best local models: `qwen2.5-coder:32b`, `deepseek-r1:32b`, `llama3.1:70b`.
 Claude Desktop / ChatGPT / Codex / Antigravity / Ollama
          |  MCP (stdio)
          v
-  server/src/rhino_architect/server.py   <- FastMCP Python server (128 tools, profile-gated)
+  server/src/rhino_architect/server.py   <- MCPServer, MCP SDK v2 (129 tools, profile-gated)
          |  TCP 127.0.0.1:9544
          |  per-user auth token + [1-byte flag][4-byte len][payload]
          v
-  plugin/RhinoAIBridge.rhp               <- C# Rhino 8 plugin (.NET 8), 157 commands
+  plugin/RhinoAIBridge.rhp               <- C# Rhino 8 plugin (.NET 8), 162 commands incl. batch
          |  UI-thread dispatch + deferred redraw
          v
   Rhino 8 document
 ```
 
-**Protocol 5** multiplexes by `request_id`, so reads and `ping` answer from the plugin's socket thread while the UI thread runs a long script. Mutating requests are registered for **idempotent replay**: if the connection drops after delivery, re-sending the same `request_id` replays the cached result instead of duplicating geometry. Viewport captures travel as raw **binary frames** rather than inflated base64.
+**Bridge protocol 5.1** multiplexes by `request_id`, so reads and `ping` answer from the plugin's socket thread while the UI thread runs a long script. Mutating requests are registered for **idempotent replay**: if the connection drops after delivery, re-sending the same `request_id` replays the cached result instead of duplicating geometry. Viewport captures travel as raw **binary frames** rather than inflated base64. The Python server uses MCP SDK v2 (`mcp` 2.3.0 in the lockfile), serving MCP clients from both the 2025-11-25 and 2026-07-28 protocol eras.
 
-**Atomic batches** run inside a single Rhino undo record; any failure triggers one `Doc.Undo()`.
+**Atomic batches** run inside a single Rhino undo record; any failure triggers one `Doc.Undo()`. Failed batches report `BATCH_FAILED` / `BATCH_ROLLED_BACK`; read the failing `results[i]` and its `error.fix`. Check `rolled_back` / `rollback_error` before retrying: non-atomic changes may remain, and undo itself can fail.
 
 **Checkpoint economics:** snapshots are skipped when the scene hasn't changed, throttled on large documents, and controllable per call with `checkpoint="off" | "auto" | "force"`.
 
@@ -287,21 +300,23 @@ cd plugin && dotnet build --configuration Release
 cd ../server && uv sync --group dev && uv run pytest -q && uv run ruff check src tests
 ```
 
-CI builds the plugin, lints, and runs the test suite on every push.
+CI builds the plugin, lints, and runs the test suite on pushes to `main` and pull requests into `main`.
 
 ---
 
 ## Troubleshooting
 
-**"Cannot connect to Rhino"** — open Rhino. The bridge auto-starts; if it doesn't, run `AIBridge` once and re-check `PlugInManager` shows the plugin as loaded.
+**`RHINO_NOT_CONNECTED` / "Cannot connect to Rhino"** — connection failures consistently use this code, including `ping`, captures, batches and Python 3 execution. Open Rhino. The bridge auto-starts; if it doesn't, run `AIBridge` once and re-check `PlugInManager` shows the plugin as loaded. Check the scene before retrying a mutation: it may have started before the connection failed.
 
 **The installer closed instantly / I don't know if it worked** — fixed in v4.11.0. The installer now prints a verification report and always waits for ENTER. Every run writes `install-log.txt`; attach that to an issue.
 
 **"Rhino is running" / "MCP server is running" during install** — both hold their files open. Quit Rhino *and* your AI client, then re-run.
 
-**Tool not found in my client** — check your profile. `RHINO_TOOLS=standard` hides ~50 long-tail tools; they remain callable via `batch`, or set `RHINO_TOOLS=full`.
+**Tool not found in my client** — check your profile. `RHINO_TOOLS=standard` advertises 71 of 129 tools; plugin commands remain callable via `batch`, or set `RHINO_TOOLS=full`.
 
-**`execute_python3` unavailable** — call `ping` and read `script_engines.python3.reason`. It states exactly what's missing (Rhino 8.11+, the `rhinocode` CLI, or Developer mode).
+**`needs_confirmation` / `CONFIRMATION_REQUIRED`** — nothing has changed yet. Large deletes, non-empty `all` deletes and every checkpoint restore need user agreement. Clients with elicitation ask directly; clients without it return the impact to the model. The model must ask you unless you already requested exactly that operation, then re-call with `confirm=true`. This never bypasses an elicitation dialog. Never retry `USER_DECLINED`; `CONFIRMATION_FAILED` means the confirmation channel failed, so resolve that before proceeding. `ping.client` reports protocol, client identity, elicitation and progress support.
+
+**`execute_python3` unavailable** — Developer mode is required. `engine="inprocess"` requires a plugin advertising `py3_inproc`; `PY3_INPROC_UNAVAILABLE` means update the plugin or explicitly choose `rhinocode`. The RhinoCode path needs Rhino 8.11+ and the CLI; `ping.script_engines.python3.reason` diagnoses that path. After `PY3_NO_RESULT` or a timeout, inspect the scene and diagnostics: the script may have partly run. Never automatically rerun on either engine.
 
 **Health check** — `powershell install/rhino-mcp-healthcheck.ps1`, or `cd server && uv run python ../scripts/doctor.py`.
 
@@ -309,12 +324,28 @@ CI builds the plugin, lints, and runs the test suite on every push.
 
 ## Changelog
 
-### v4.16.0 (current)
+### v5.0.0 (current)
+
+- **Response contract change** — results keep existing fields and add `status`; read optional `warnings` and `adjusted[]` (`param`, `requested`, `used`, `reason`). Errors add `error{code,message,fix}`, suggestions in `alternatives` where available, and `missing_ids` / `found_count` for missing objects. `INVALID_ARGUMENTS` lists all semantic problems in `error.problems`; the registry is at `rhino://errors`
+- **Auto-thumbnails now opt-in (previously on)** — default off; set `RHINO_AUTO_THUMBNAIL=1` to receive previews as MCP image blocks instead of base64 JSON text. Verify with `capture_viewport` / `capture_review_set`; explicit capture tools are unchanged
+- **Confirmation flow change for clients without elicitation** — large deletes (default 25+ objects), any non-empty `all` delete and every checkpoint restore return `needs_confirmation` / `CONFIRMATION_REQUIRED`. Ask the user unless they already requested exactly that, then re-call with `confirm=true`. Clients with elicitation still ask directly; `confirm=true` cannot bypass them. Never retry `USER_DECLINED`
+- **Six tools moved from standard to full** — `create_core`, `setup_arch_layers`, `capture_inspection_view`, `thumbnail`, `capture_elevations`, `create_all_plans`. Their plugin commands remain callable via `batch`; structured equivalents stay in standard. Profiles now advertise **22 / 71 / 129** tools; standard definitions fit within 10K tokens
+- **MCP SDK v2** — `MCPServer`, with `mcp` 2.3.0 locked, serves both 2025-11-25 and 2026-07-28 clients. `ping.client` reports the connected client's protocol, identity and capabilities
+- **Python 3 in-process** — `execute_python3(engine="auto")` prefers the plugin's `run_python3` Script Editor runner when `py3_inproc` is advertised; `inprocess` and `rhinocode` select explicitly. Both capture output and tracebacks. Failures never switch engines and rerun; inspect partial work after `PY3_NO_RESULT`
+- **Start with `get_context`** — selection, active view, units, document summary and latest checkpoint in one read, available in every profile
+- **Connection failures use `RHINO_NOT_CONNECTED` everywhere** — including `ping`, image/capture tools, batches, Python 3, restore preflight, self-test, PDF tracing and cancellation. Check the scene before retrying a mutation that may have started
+- **Batch failures identify the child** — `BATCH_FAILED` / `BATCH_ROLLED_BACK` retain child messages; the parent fix points to the failing `results[i]`, its code and its fix. Inspect rollback diagnostics and partial changes before retrying
+- **Typo-layer hints** — `Created new layer ...; did you mean ...` warns when a new name closely resembles an existing layer, with `alternatives` (numbered-layer increments excluded). The layer was still created; use the intended alternative. Case/whitespace-only canonicalization no longer appears in `adjusted[]`
+- **Package launch** — `uvx rhino-architect@latest` is available once published to PyPI; install the Rhino plugin separately. The chat client remains a repository demo
+- **Session distiller and WAL diagnostics** — reports failed calls, retries, script workarounds, changed defaults and call storms, with a ranked fix list and `report --json`. Failed-command WAL end records now include `error_code` and a single-line `message` capped at 300 characters, so failures group by their real code; success records and older logs remain compatible
+
+### v4.16.0
+
 - **Live progress for long operations** (protocol 5.1) — batches report `op 7/40` as they run, and long scripts, area schedules and clash checks send a heartbeat (`running 42s of 180s budget`), all surfaced as MCP progress notifications, so a long build no longer looks like a hang. Negotiated: older plugins and clients keep working unchanged
 - **`execute_python3` fixed** — it now returns the script's real `stdout`/`stderr`, reports a script that raises as an error with a traceback (it previously came back `ok`), and actually honours `timeout_seconds`
 - **Session distiller** (`evals/distill_session.py`) — turns the write-ahead log every session already keeps into a report (command mix, failures, retries, slow calls) and a draft eval task measured from the live scene
 - The `dist/` staleness check now also verifies the protocol version and advertised features — it previously passed while `dist/` lacked protocol 5.1 entirely
-- **Confirmation before big deletes and checkpoint restores** (MCP elicitation) — the server knows what the model doesn't: that `delete_objects(["all"])` means 842 objects including hidden ones, or that a restore throws away everything since the save. Clients that support elicitation ask you first, quoting the real count; saying no means nothing is touched. Clients without it behave as before
+- **Confirmation before big deletes and checkpoint restores** (MCP elicitation) — clients that support elicitation ask first, quoting the real count; saying no means nothing is touched. v5.0.0 adds the `needs_confirmation` flow for clients without elicitation
 - **Distilled eval tasks check elevation**, not just size — a roof dropped from 8 m to the ground used to pass every drafted assertion
 - **`build.bat` fixed**: it no longer reports `BUILD SUCCESSFUL` when Rhino blocked the install (it also used to delete the plugin's DLLs before failing), and it now works from any folder. It also reads its version from `VERSION`; release notes for v4.10–v4.15 added in `docs/`
 - **`checkpoint="off"` now works on `execute_script`** — it was silently ignored there (as was `"force"`), so read-only scripts still wrote a full `.3dm` snapshot, the cost the setting exists to avoid on big models

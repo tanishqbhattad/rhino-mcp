@@ -1,6 +1,6 @@
 [project]
 name = "rhino-architect"
-version = "4.16.0"
+version = "5.0.0"
 description = "MCP server for AI-assisted architectural modelling in Rhino 8, with intent validation, Python scripting, and geometry tools."
 readme = { text = "MCP server for AI-assisted architectural modelling in Rhino 8. Run with uvx rhino-architect@latest. Requires Rhino 8 and the separately installed AIBridge plugin. See https://github.com/tanishqbhattad/rhino-mcp for setup and documentation.", content-type = "text/markdown" }
 license = { text = "MIT" }
