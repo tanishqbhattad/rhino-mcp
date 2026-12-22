@@ -4358,15 +4358,7 @@ namespace RhinoAIBridge
                 if (view == null) return null;
                 using var bmp = view.CaptureToBitmap(new Size(w, h));
                 if (bmp == null) return null;
-                var enc = ImageCodecInfo.GetImageEncoders()
-                    .FirstOrDefault(c => c.MimeType == "image/jpeg");
-                if (enc == null) return null;
-                var ep = new EncoderParameters(1);
-                ep.Param[0] = new EncoderParameter(
-                    System.Drawing.Imaging.Encoder.Quality, (long)Math.Clamp(quality, 1, 100));
-                using var ms = new MemoryStream();
-                bmp.Save(ms, enc, ep);
-                return Convert.ToBase64String(ms.ToArray());
+                return Convert.ToBase64String(ImageEncoding.EncodeJpeg(bmp, quality));
             }
             catch { return null; }
         }
@@ -4541,18 +4533,9 @@ namespace RhinoAIBridge
 
         private static byte[] Encode(Bitmap bmp, bool png, int quality)
         {
+            if (!png) return ImageEncoding.EncodeJpeg(bmp, quality);
             using var ms = new MemoryStream();
-            if (png)
-            {
-                bmp.Save(ms, ImageFormat.Png);
-            }
-            else
-            {
-                var enc = ImageCodecInfo.GetImageEncoders().FirstOrDefault(c => c.MimeType == "image/jpeg");
-                var ep = new EncoderParameters(1);
-                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)Math.Clamp(quality, 1, 100));
-                bmp.Save(ms, enc, ep);
-            }
+            bmp.Save(ms, ImageFormat.Png);
             return ms.ToArray();
         }
 
@@ -5476,17 +5459,7 @@ namespace RhinoAIBridge
 
                 if (bmp == null) return Err("Capture returned null");
 
-                var enc = ImageCodecInfo.GetImageEncoders()
-                    .FirstOrDefault(c => c.MimeType == "image/jpeg");
-                if (enc == null) return Err("JPEG encoder unavailable");
-
-                var ep = new EncoderParameters(1);
-                ep.Param[0] = new EncoderParameter(
-                    System.Drawing.Imaging.Encoder.Quality, (long)Math.Clamp(quality, 1, 100));
-
-                using var ms = new MemoryStream();
-                bmp.Save(ms, enc, ep);
-                var bytes = ms.ToArray();
+                var bytes = ImageEncoding.EncodeJpeg(bmp, quality);
 
                 var r = Ok(
                     ("image_base64", Convert.ToBase64String(bytes)),
