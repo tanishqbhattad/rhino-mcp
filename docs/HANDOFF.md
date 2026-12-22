@@ -1,6 +1,6 @@
 # rhino-mcp — Engineering Handoff
 
-**Release documentation:** v5.0.0 (bridge protocol 5.1)
+**Release documentation:** v5.0.1 (bridge protocol 5.1)
 **Repo:** https://github.com/tanishqbhattad/rhino-mcp
 **Release state:** inspect this checkout with `git status --short`, `git log --oneline -1`,
 `git describe --tags --always` and `git tag --points-at HEAD`. Version files describe the
@@ -61,7 +61,7 @@ thing*, it's probably the less valuable version of itself.
 
 ```
 rhino-mcp/
-├── VERSION                      5.0.0   — single source of truth, bump this
+├── VERSION                      5.0.1   — single source of truth, bump this
 ├── README.md                    user-facing + SEO/discoverability (keep current!)
 ├── INSTALL.bat                  end-user installer — logs to install-log.txt, never closes silently
 ├── INSTALL_GUIDE.txt
@@ -565,7 +565,7 @@ verified live in Rhino before being called done.
 
 Use `git status --short`, `git log --oneline -1`, `git describe --tags --always` and
 `git tag --points-at HEAD` for this checkout. Check the relevant remote refs for published
-release state; this document does not assert that v5.0.0 is shipped.
+release state; this document does not assert that v5.0.1 is shipped.
 
 ### Two items that need Tan (not code)
 

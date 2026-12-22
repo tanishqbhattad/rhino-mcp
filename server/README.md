@@ -1,4 +1,4 @@
-# Rhino Architect MCP Server v5.0.0
+# Rhino Architect MCP Server v5.0.1
 
 Python MCP server for the Rhino 8 AIBridge plugin. Uses MCP SDK v2 (`MCPServer`, locked
 to `mcp` 2.3.0) and bridge protocol 5.1. Profiles advertise 22 / 71 / 129 tools

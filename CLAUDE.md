@@ -62,7 +62,7 @@ uv --directory server run python ../evals/distill_session.py report latest
    behaviour fix (no version/command/protocol change), so don't wait for it to complain.
 7. **Keep release versions aligned:** `VERSION`, `server/pyproject.toml:version`, plugin
    version properties and `docs/COMPATIBILITY.json`; regenerate `server/uv.lock` with `uv lock`.
-   Package v5.0.0 still uses bridge protocol 5.1.
+   Package v5.0.1 still uses bridge protocol 5.1.
 8. **Don't restart Claude Desktop programmatically** — it kills the session. Ask the user.
 9. Fully qualify **`System.Environment`** in the plugin (`Rhino.DocObjects.Environment` collides).
 10. **Ruff is real-bugs-only (`E9`,`F`).** Don't add a formatter and reflow 18k lines.

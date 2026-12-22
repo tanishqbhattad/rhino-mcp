@@ -324,7 +324,11 @@ CI builds the plugin, lints, and runs the test suite on pushes to `main` and pul
 
 ## Changelog
 
-### v5.0.0 (current)
+### v5.0.1 (current)
+
+- **Viewport capture works on Rhino for Mac** — `capture_viewport`, `thumbnail` and auto-thumbnails failed there because Rhino for Mac's `System.Drawing.Common` has no JPEG codec classes. JPEG encoding now lives in one shared helper. Windows output is unchanged; on Mac the JPEG `quality` setting is ignored. Thanks to [@mehmetevinc-max](https://github.com/mehmetevinc-max) ([#3](https://github.com/tanishqbhattad/rhino-mcp/pull/3))
+
+### v5.0.0
 
 - **Response contract change** — results keep existing fields and add `status`; read optional `warnings` and `adjusted[]` (`param`, `requested`, `used`, `reason`). Errors add `error{code,message,fix}`, suggestions in `alternatives` where available, and `missing_ids` / `found_count` for missing objects. `INVALID_ARGUMENTS` lists all semantic problems in `error.problems`; the registry is at `rhino://errors`
 - **Auto-thumbnails now opt-in (previously on)** — default off; set `RHINO_AUTO_THUMBNAIL=1` to receive previews as MCP image blocks instead of base64 JSON text. Verify with `capture_viewport` / `capture_review_set`; explicit capture tools are unchanged
