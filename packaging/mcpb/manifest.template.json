@@ -1,0 +1,66 @@
+{
+  "manifest_version": "0.4",
+  "name": "rhino-architect",
+  "display_name": "Rhino Architect",
+  "version": "{{VERSION}}",
+  "description": "Model in Rhino 8 by chatting: create geometry, then check that it matches what you asked for.",
+  "long_description": "Connects Claude to Rhino 8 on this computer. Claude can build and edit geometry, take viewport captures and verify dimensions.\n\n**You also need the Rhino plugin:** in Rhino run `PackageManager`, install **rhino-architect**, restart Rhino, then run `AIBridge` if the bridge has not started.\n\nThe first start downloads Python packages, which can take a few minutes and needs an internet connection.",
+  "author": {
+    "name": "Tanishq Bhattad",
+    "url": "https://github.com/tanishqbhattad"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tanishqbhattad/rhino-mcp"
+  },
+  "homepage": "https://github.com/tanishqbhattad/rhino-mcp",
+  "documentation": "https://github.com/tanishqbhattad/rhino-mcp#readme",
+  "support": "https://github.com/tanishqbhattad/rhino-mcp/issues",
+  "icon": "icon.png",
+  "license": "MIT",
+  "keywords": ["rhino", "rhino3d", "architecture", "cad", "3d-modeling"],
+  "server": {
+    "type": "uv",
+    "entry_point": "launch.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": ["run", "--directory", "${__dirname}", "--frozen", "--no-dev", "python", "launch.py"],
+      "env": {
+        "RHINO_TOOLS": "${user_config.tool_profile}",
+        "RHINO_CONFIRM_DELETE_OVER": "${user_config.confirm_delete_over}",
+        "RHINO_AUTO_THUMBNAIL": "${user_config.auto_thumbnail}"
+      }
+    }
+  },
+  "tools_generated": true,
+  "compatibility": {
+    "platforms": ["win32"],
+    "runtimes": {
+      "python": ">=3.10"
+    }
+  },
+  "user_config": {
+    "tool_profile": {
+      "type": "string",
+      "title": "Tool set size (lean, standard or full)",
+      "description": "How many tools Claude sees. standard suits most people; lean uses less of the conversation; full shows everything.",
+      "default": "standard",
+      "required": false
+    },
+    "confirm_delete_over": {
+      "type": "number",
+      "title": "Ask before deleting this many objects or more",
+      "description": "Claude asks you first when one deletion reaches this number. 0 turns off this question.",
+      "default": 25,
+      "min": 0,
+      "required": false
+    },
+    "auto_thumbnail": {
+      "type": "boolean",
+      "title": "Show a small picture after changes",
+      "description": "Adds a viewport preview to the chat automatically. Uses more of the conversation.",
+      "default": false,
+      "required": false
+    }
+  }
+}

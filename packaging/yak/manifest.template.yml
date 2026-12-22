@@ -1,0 +1,20 @@
+# Yak (Rhino Package Manager) manifest. scripts/build_packages.ps1 fills {{VERSION}} from VERSION.
+# Format: https://developer.rhino3d.com/guides/yak/the-package-manifest/
+---
+name: rhino-architect
+version: {{VERSION}}
+authors:
+- Tanishq Bhattad
+description: >
+  The Rhino side of rhino-architect: lets an AI assistant model in Rhino 8 over the Model Context
+  Protocol, and check that what it built matches what was asked. Listens on this computer only.
+  Also needs the rhino-architect server in your AI client (the .mcpb file for Claude Desktop).
+url: https://github.com/tanishqbhattad/rhino-mcp
+keywords:
+- mcp
+- ai
+- architecture
+- modeling
+- automation
+- guid:a1b2c3d4-e5f6-7890-abcd-ef1234567890
+icon: icon.png

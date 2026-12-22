@@ -8,3 +8,4 @@ server/.uv-cache/
 server/.pytest_cache/
 *.pyc
 evals/results.jsonl
+out/

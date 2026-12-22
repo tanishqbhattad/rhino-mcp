@@ -19,7 +19,6 @@ from pathlib import Path
 PLUGIN_PORT = int(os.environ.get("RHINO_PORT", "9544"))
 PLUGIN_HOST = os.environ.get("RHINO_HOST", "127.0.0.1")
 CLAUDE_CONFIG = Path(os.environ.get("APPDATA", "")) / "Claude" / "claude_desktop_config.json"
-RHINO_PLUGIN_DIR = Path(os.environ.get("APPDATA", "")) / "McNeel" / "Rhinoceros" / "8.0" / "Plug-ins" / "RhinoAIBridge"
 
 GREEN  = "\033[92m"
 YELLOW = "\033[93m"
@@ -110,23 +109,80 @@ def check_port():
     except Exception as e:
         fail(f"Connection error: {e}")
 
-def check_plugin_files():
+# The Rhino plugin can be installed two ways, into two different folders. Both copies
+# carry the same plug-in GUID, so having both is a conflict: Rhino loads only one of
+# them, and it may be the older one.
+PACKAGE_NAME = "rhino-architect"
+_RHP_NAME = "RhinoAIBridge.rhp"
+
+
+def rhp_version(path: Path) -> str | None:
+    """File version from the .rhp's Windows version resource (None if unreadable)."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    at = data.find(struct.pack("<I", 0xFEEF04BD))  # VS_FIXEDFILEINFO signature
+    if at < 0 or at + 16 > len(data):
+        return None
+    major_minor, build_rev = struct.unpack_from("<II", data, at + 8)
+    return f"{major_minor >> 16}.{major_minor & 0xFFFF}.{build_rev >> 16}"
+
+
+def find_plugin_installs(appdata: Path | None = None) -> list[dict]:
+    """Every installed copy of the plugin in this user's Rhino 8 profile."""
+    if appdata is None:
+        appdata = Path(os.environ.get("APPDATA", ""))
+    rhino = appdata / "McNeel" / "Rhinoceros"
+    found = []
+
+    manual = rhino / "8.0" / "Plug-ins" / "RhinoAIBridge" / _RHP_NAME
+    if manual.is_file():
+        found.append({"source": "INSTALL.bat", "path": manual, "version": rhp_version(manual)})
+
+    package = rhino / "packages" / "8.0" / PACKAGE_NAME
+    if package.is_dir():
+        try:  # Yak records which of the installed versions is the active one
+            active = (package / "manifest.txt").read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeDecodeError):
+            active = ""
+        copies = sorted(package.rglob(_RHP_NAME))
+        if active and (package / active).is_dir():
+            copies = [c for c in copies if c.relative_to(package).parts[0] == active]
+        for rhp in copies:
+            found.append({
+                "source": "Package Manager",
+                "path": rhp,
+                "version": rhp_version(rhp) or rhp.relative_to(package).parts[0],
+            })
+    return found
+
+
+def check_plugin_files(appdata: Path | None = None):
     print(f"\n{BOLD}[5] Rhino plugin files{RESET}")
-    if RHINO_PLUGIN_DIR.exists():
-        rhp = RHINO_PLUGIN_DIR / "RhinoAIBridge.rhp"
-        if rhp.exists():
-            size_kb = rhp.stat().st_size // 1024
-            ok(f"RhinoAIBridge.rhp found ({size_kb} KB)")
-        else:
-            fail("RhinoAIBridge.rhp not found -- run INSTALL.bat")
-        for dll in ["Newtonsoft.Json.dll"]:
-            if (RHINO_PLUGIN_DIR / dll).exists():
-                ok(f"{dll} found")
-            else:
-                warn(f"{dll} missing -- run INSTALL.bat")
-    else:
-        fail(f"Plugin directory not found: {RHINO_PLUGIN_DIR}")
-        info("Run INSTALL.bat to install the plugin")
+    installs = find_plugin_installs(appdata)
+    if not installs:
+        fail("RhinoAIBridge.rhp not found")
+        info(f"In Rhino run PackageManager and install {PACKAGE_NAME}, or run INSTALL.bat")
+        return
+
+    for item in installs:
+        ok(f"{item['source']}: version {item['version'] or 'unknown'}")
+        info(str(item["path"]))
+        if not (item["path"].parent / "Newtonsoft.Json.dll").exists():
+            warn("Newtonsoft.Json.dll missing next to it -- reinstall the plugin")
+
+    manual = [i for i in installs if i["source"] == "INSTALL.bat"]
+    if manual and len(manual) < len(installs):
+        warn("The plugin is installed TWICE. Both copies share one plug-in ID, so Rhino")
+        info("loads only one of them, possibly the older one.")
+        info("Fix (keeps the Package Manager copy, which can update itself):")
+        info("  1. Close Rhino.")
+        info(f"  2. Delete the folder {manual[0]['path'].parent}")
+        info("  3. Open Rhino and run AIBridge. If the command is unknown, run")
+        info("     PlugInManager, click Install and pick the Package Manager path above.")
+        info("Do not run INSTALL.bat again afterwards: it would recreate the second copy.")
+
 
 def check_claude_config():
     print(f"\n{BOLD}[6] Claude Desktop configuration{RESET}")
@@ -165,8 +221,9 @@ def check_claude_config():
         else:
             warn("rhino-architect entry found but --directory arg missing")
     else:
-        fail("rhino-architect not configured in Claude Desktop")
-        info("Run INSTALL.bat to configure Claude Desktop")
+        warn("rhino-architect not configured in claude_desktop_config.json")
+        info("This is expected if you installed the .mcpb extension in Claude Desktop")
+        info("Otherwise run INSTALL.bat to configure Claude Desktop")
         info(f"Or manually add to {CLAUDE_CONFIG}")
 
 def main():

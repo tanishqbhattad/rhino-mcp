@@ -1,0 +1,42 @@
+name: Packages
+
+# Builds the Rhino package (.yak) and the Claude Desktop bundle (.mcpb) and keeps them
+# as workflow artifacts. It publishes nothing and needs no secrets.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    name: Build install packages
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Rhino is not installed here. McNeel publishes a standalone yak for build machines:
+      # https://developer.rhino3d.com/guides/yak/yak-cli-reference/
+      - name: Get the standalone yak
+        shell: pwsh
+        run: |
+          $yak = Join-Path $env:RUNNER_TEMP 'yak.exe'
+          Invoke-WebRequest https://files.mcneel.com/yak/tools/0.20.0/win-x64/yak.exe -OutFile $yak
+          "YAK_EXE=$yak" >> $env:GITHUB_ENV
+      - name: Build packages
+        shell: pwsh
+        run: pwsh scripts/build_packages.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rhino-architect-packages
+          path: |
+            out/*.yak
+            out/*.mcpb
+          if-no-files-found: error
